@@ -29,10 +29,30 @@ const generalPatterns = [
   [GeneralComponent.PLANE_DIAGONAL, "plane-diagonal"],
   [GeneralComponent.SPACE_DIAGONAL, "space-diagonal"],
 ];
+const allGeneralComponents = GeneralComponent.ORTHOGONAL | GeneralComponent.PLANE_DIAGONAL | GeneralComponent.SPACE_DIAGONAL;
+
+export function canSplitGeneral(piece) {
+  if (piece?.kind !== Kind.GENERAL || piece.promoted) return false;
+  const components = piece.generalComponents;
+  return (components & (components - 1)) !== 0;
+}
+
+function generalComponentBetween(from, to) {
+  const { x, y, z } = sub(to, from);
+  const absX = Math.abs(x), absY = Math.abs(y), absZ = Math.abs(z);
+  if (Math.max(absX, absY, absZ) > 1) return 0;
+  return generalPatterns[absX + absY + absZ - 1]?.[0] ?? 0;
+}
+
+function promotesGeneralAt(piece, target) {
+  return piece.kind === Kind.GENERAL && !piece.promoted
+    && target.y === (piece.side === Side.WHITE ? 7 : 0);
+}
 
 function canMergeGenerals(mover, occupant, components = mover.generalComponents) {
   return mover.kind === Kind.GENERAL && occupant?.kind === Kind.GENERAL
-    && mover.side === occupant.side && (components & occupant.generalComponents) === 0;
+    && !mover.promoted && !occupant.promoted && mover.side === occupant.side
+    && (components & occupant.generalComponents) === 0;
 }
 
 export class TerrariumModel {
@@ -96,8 +116,8 @@ export class TerrariumModel {
 
   addGenerals(side, homeY) {
     const { ORTHOGONAL, PLANE_DIAGONAL, SPACE_DIAGONAL } = GeneralComponent;
-    const all = ORTHOGONAL | PLANE_DIAGONAL | SPACE_DIAGONAL;
-    const canopy = [SPACE_DIAGONAL, PLANE_DIAGONAL, ORTHOGONAL, all, all, ORTHOGONAL, PLANE_DIAGONAL, SPACE_DIAGONAL];
+    const canopy = [SPACE_DIAGONAL, PLANE_DIAGONAL, ORTHOGONAL, allGeneralComponents, allGeneralComponents,
+      ORTHOGONAL, PLANE_DIAGONAL, SPACE_DIAGONAL];
     canopy.forEach((generalComponents, file) => {
       this.pieces.push({
         id: this.nextId++, side, kind: Kind.GENERAL, position: v(file, homeY, 10),
@@ -241,19 +261,27 @@ export class TerrariumModel {
     }
   }
 
+  splitsGeneralOnMove(piece, target, requestedSplit = false) {
+    return canSplitGeneral(piece) && (requestedSplit || promotesGeneralAt(piece, target));
+  }
+
   generalMoves(piece, split) {
+    if (split && !canSplitGeneral(piece)) return [];
     const carriedIds = split ? null : this.upwardCarriedIds(piece);
     const moves = [];
     for (const [mask, pattern] of generalPatterns) {
-      if (!(piece.generalComponents & mask) || (split && piece.generalComponents === mask)) continue;
+      if (!(piece.generalComponents & mask)) continue;
       for (const direction of this.scanDirections(piece, pattern)) {
         const target = add(piece.position, direction);
-        if (!TerrariumModel.isInside(target) || this.isSolid(target)) continue;
+        if (!TerrariumModel.isInside(target)) continue;
         const occupant = this.pieceAt(target);
-        const movingComponents = split ? mask : piece.generalComponents;
-        if (occupant && occupant.side === piece.side && !carriedIds?.has(occupant.id)
-          && !canMergeGenerals(piece, occupant, movingComponents)) continue;
-        if (split || this.canTransportTower(piece, target)) moves.push(target);
+        const detaches = this.splitsGeneralOnMove(piece, target, split);
+        if (occupant?.side === piece.side) {
+          if (promotesGeneralAt(piece, target)) continue;
+          const carried = !detaches && carriedIds?.has(occupant.id);
+          if (!carried && !canMergeGenerals(piece, occupant, detaches ? mask : piece.generalComponents)) continue;
+        }
+        if (detaches || this.canTransportTower(piece, target)) moves.push(target);
       }
     }
     return moves;
@@ -378,7 +406,7 @@ export class TerrariumModel {
         for (const opponent of this.pieces) {
           if (opponent.side === king.side) continue;
           if (this.legalMoves(opponent, false).some(target => eq(target, position))) return true;
-          if (opponent.kind === Kind.GENERAL && this.legalMoves(opponent, false, true).some(target => eq(target, position))) return true;
+          if (canSplitGeneral(opponent) && this.legalMoves(opponent, false, true).some(target => eq(target, position))) return true;
         }
       }
       return false;
@@ -390,16 +418,29 @@ export class TerrariumModel {
   addSliding(piece,result,directions){const carriedIds=this.upwardCarriedIds(piece);for(const direction of directions){for(let distance=1;distance<16;distance++){const target=add(piece.position,mul(direction,distance));if(!TerrariumModel.isInside(target))break;if(this.isSolid(target)){if(this.canExcavate(piece,target))result.push(target);break;}const occupant=this.pieceAt(target);if(!occupant||carriedIds.has(occupant.id)){result.push(target);continue;}if(occupant.side!==piece.side)result.push(target);break;}}}
   addStepping(piece,result,offsets){const carriedIds=this.upwardCarriedIds(piece);for(const offset of offsets){const target=add(piece.position,offset);if(!TerrariumModel.isInside(target))continue;if(this.isSolid(target)){if(this.canExcavate(piece,target))result.push(target);continue;}const occupant=this.pieceAt(target);if(!occupant||carriedIds.has(occupant.id)||occupant.side!==piece.side)result.push(target);}}
 
-  tryMove(target, split = false) {
+  tryMove(target, requestedSplit = false) {
     this.lastFalls=[];this.lastTerrainChanges=[];this.lastPieceRemovals=[]; let piece=this.selected;
-    if(!piece||this.pendingPromotionPieceId!=null||!this.legalMoves(piece,true,split).some(p=>eq(p,target))){this.message="That cell is not reachable.";return false;}
+    if(!piece||this.pendingPromotionPieceId!=null||!this.legalMoves(piece,true,requestedSplit).some(p=>eq(p,target))){this.message="That cell is not reachable.";return false;}
+    const split = this.splitsGeneralOnMove(piece, target, requestedSplit);
     this.pushHistory(); const from={...piece.position},events=[],excavating=this.isSolid(target);let destination={...target};
     const previousPawn=this.enPassantPawnId,previousTarget=this.enPassantTarget;this.enPassantPawnId=null;this.enPassantTarget=null;
     if (split) piece = this.detachGeneral(piece, target);
     const releases=piece.kind===Kind.PAWN&&this.plane!==Plane.XY&&target.x===from.x&&target.y===from.y&&target.z>from.z&&!excavating;
     const castling=piece.kind===Kind.KING&&this.plane===Plane.XY&&target.y===from.y&&target.z===from.z&&Math.abs(target.x-from.x)===2;
-    if(excavating){this.removeTerrain(target,events,piece.id);destination=this.moveDestination(piece,target,true);events.push(`${piece.kind} excavated ${TerrariumModel.cellName(target)}.`);if(!this.pieces.includes(piece)){this.message=events.join("  ");return this.finishMove()}}
-    else {
+    if (excavating) {
+      this.removeTerrain(target, events, piece.id);
+      destination = this.moveDestination(piece, target, true);
+      events.push(`${piece.kind} excavated ${TerrariumModel.cellName(target)}.`);
+      if (!this.pieces.includes(piece)) {
+        if (piece.kind === Kind.GENERAL) {
+          this.lastFalls.push({ pieceId: piece.id, side: piece.side, kind: piece.kind, from,
+            to: { ...target }, perished: true, startsWithMove: true });
+          if (!this.winner) this.resolveGravity(events);
+        }
+        if (!this.winner) this.message = events.join("  ");
+        return this.finishMove();
+      }
+    } else {
       let captured = this.pieceAt(target);
       if (captured && !split && this.upwardCarriedIds(piece).has(captured.id)) captured = null;
       if (!captured && piece.kind === Kind.PAWN && eq(previousTarget, target) && previousPawn != null)
@@ -416,6 +457,11 @@ export class TerrariumModel {
     const transport=split?{members:[],knockedOff:0}:this.planTowerTransport(piece,destination),transported=transport.members.filter(m=>!eq(m.piece.position,m.destination)).length,movingIds=new Set([piece.id,...transport.members.map(m=>m.piece.id)]);
     for(const move of transport.members.filter(m=>!eq(m.piece.position,m.destination))){const collided=this.pieceAt(move.destination);if(!collided||movingIds.has(collided.id)||collided.side===move.piece.side)continue;this.destroyPiece(collided,`${move.piece.kind} in the moving tower captured ${collided.kind}.`);events.push(`Carried ${move.piece.side} ${move.piece.kind} captured ${collided.side} ${collided.kind}.`)}
     piece.position=destination;piece.hasMoved=true;
+    if (promotesGeneralAt(piece, destination)) {
+      piece.generalComponents = allGeneralComponents;
+      piece.promoted = true;
+      events.push(`${piece.side} General promoted to a locked 1-1-1.`);
+    }
     for(const member of transport.members){const carriedFrom={...member.piece.position};member.piece.position={...member.destination};if(eq(carriedFrom,member.destination))continue;member.piece.hasMoved=true;this.lastFalls.push({pieceId:member.piece.id,side:member.piece.side,kind:member.piece.kind,from:carriedFrom,to:{...member.destination},perished:false,startsWithMove:true});}
     if(transported)events.push(`${transported+1}-piece section moved together.`);if(transport.knockedOff)events.push(`${piece.kind===Kind.KNIGHT?"An obstruction left":"An obstruction knocked"} ${transport.knockedOff} tower piece(s) behind!`);
     if(castling){const direction=Math.sign(target.x-from.x),rookFrom=v(direction<0?0:7,from.y,from.z),rook=this.pieceAt(rookFrom);if(rook){const rookTo=v(target.x-direction,from.y,from.z);rook.position=rookTo;rook.hasMoved=true;this.lastFalls.push({pieceId:rook.id,side:rook.side,kind:rook.kind,from:rookFrom,to:rookTo,perished:false,startsWithMove:true});events.push(direction>0?"Castled kingside.":"Castled queenside.");}}
@@ -425,15 +471,13 @@ export class TerrariumModel {
     if(this.pieces.includes(piece)&&piece.kind===Kind.PAWN&&this.onEnemyBackRank(piece)){this.pendingPromotionPieceId=piece.id;events.push("Pawn reached the far rank — choose a promotion, then return it home to awaken true-3D movement.");}
     for(const candidate of this.pieces)if(candidate.kind!==Kind.PAWN&&candidate.kind!==Kind.GENERAL&&!candidate.promoted&&(candidate.pawnOrigin?this.onOwnHomeRank(candidate):this.onEnemyBackRank(candidate))){candidate.promoted=true;events.push(candidate.pawnOrigin?`${candidate.side} ${candidate.kind} returned home and awakened its true-3D movement.`:`${candidate.side} ${candidate.kind} awakened its true-3D movement.`)}
     const plane = piece.kind === Kind.GENERAL ? "" : ` on ${this.plane}`;
-    const moved=excavating?`${piece.side} ${piece.kind} excavated along ${this.plane}.`:`${piece.side} ${piece.kind}${split?" split":""}: ${TerrariumModel.cellName(from)} → ${TerrariumModel.cellName(target)}${plane}.`;
+    const moved=excavating&&piece.kind!==Kind.GENERAL?`${piece.side} ${piece.kind} excavated along ${this.plane}.`:`${piece.side} ${piece.kind}${split?" split":""}: ${TerrariumModel.cellName(from)} → ${TerrariumModel.cellName(target)}${plane}.`;
     if (!this.winner) this.message=events.length?`${moved}  ${events.join("  ")}`:moved;
     return this.finishMove();
   }
 
   detachGeneral(source, target) {
-    const delta = sub(target, source.position);
-    const axisCount = Math.abs(delta.x) + Math.abs(delta.y) + Math.abs(delta.z);
-    const generalComponents = generalPatterns[axisCount - 1][0];
+    const generalComponents = generalComponentBetween(source.position, target);
     source.generalComponents &= ~generalComponents;
     const detached = {
       ...clonePiece(source), id: this.nextId++,
@@ -659,8 +703,8 @@ export class TerrariumModel {
     return !stationary.length && (movingTower || fall >= 4) ? Outcome.FATAL : Outcome.CRATER;
   }
   isExcavationTarget(p, plane = this.plane){return !!this.selected&&this.isSolid(p)&&this.canExcavate(this.selected,p,plane);}
-  canExcavate(piece,target,plane=this.plane){if(piece.kind===Kind.GENERAL)return false;if(piece.kind!==Kind.PAWN)return target.z>=piece.position.z;return plane!==Plane.XY&&this.isWallLatched(piece.position)&&eq(target,add(piece.position,v(0,0,1)));}
-  moveDestination(piece,target,excavating){if(!excavating)return{...target};if(piece.kind===Kind.KNIGHT||piece.kind===Kind.PAWN)return{...piece.position};if(piece.kind===Kind.KING)return{...target};return sub(target,this.stepToward(piece.position,target));}
+  canExcavate(piece,target,plane=this.plane){if(piece.kind===Kind.GENERAL)return !!(piece.generalComponents&generalComponentBetween(piece.position,target));if(piece.kind!==Kind.PAWN)return target.z>=piece.position.z;return plane!==Plane.XY&&this.isWallLatched(piece.position)&&eq(target,add(piece.position,v(0,0,1)));}
+  moveDestination(piece,target,excavating){if(!excavating||piece.kind===Kind.KING||piece.kind===Kind.GENERAL)return{...target};if(piece.kind===Kind.KNIGHT||piece.kind===Kind.PAWN)return{...piece.position};return sub(target,this.stepToward(piece.position,target));}
   stepToward(from,to){return v(Math.sign(to.x-from.x),Math.sign(to.y-from.y),Math.sign(to.z-from.z));}
   planeAxes(plane){return plane===Plane.XY?[v(1,0,0),v(0,1,0)]:plane===Plane.XZ?[v(1,0,0),v(0,0,1)]:[v(0,1,0),v(0,0,1)];}
   static cellName(p){return `${String.fromCharCode(65+p.x)}${p.y+1}·${p.z}`;}
@@ -727,8 +771,10 @@ function generateMoves(position, side) {
         seen.add(destination);
         moves.push({ pieceId: piece.id, plane, target });
       }
-      if (piece.kind === Kind.GENERAL) {
-        for (const target of position.legalMoves(piece, true, true)) moves.push({ pieceId: piece.id, plane, target, split: true });
+      if (canSplitGeneral(piece)) {
+        for (const target of position.legalMoves(piece, true, true)) {
+          if (!position.splitsGeneralOnMove(piece, target)) moves.push({ pieceId: piece.id, plane, target, split: true });
+        }
       }
     }
   }

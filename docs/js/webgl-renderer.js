@@ -1,4 +1,4 @@
-import { Side, Kind, Plane, Outcome, GeneralComponent } from "./engine.js";
+import { Side, Kind, Plane, Outcome, GeneralComponent } from "./engine.js?v=general-promotion";
 
 const TAU = Math.PI * 2;
 const vec = (x=0,y=0,z=0)=>({x,y,z});
@@ -110,7 +110,14 @@ export class WorldRenderer {
   targetPoint(model,{target,plane,true3D}){
     const excavation=model.isExcavationTarget(target,plane);
     if(!excavation&&(true3D||model.selected?.kind===Kind.GENERAL))return vec(target.x,target.y,target.z+.49);
+    if(excavation&&model.selected?.kind===Kind.GENERAL)return this.generalDigGeometry(model,target,plane).center;
     return this.moveGeometry(plane,target,excavation).center;
+  }
+  generalDigGeometry(model,target,plane){
+    const towardCamera=sub(this.camera,vec(target.x,target.y,target.z+.5));
+    const face=this.cellFaces(target,model.solids).filter(face=>dot(face.normal,towardCamera)>0)
+      .sort((a,b)=>dot(b.normal,towardCamera)-dot(a.normal,towardCamera))[0];
+    return face?{...face,center:add(face.center,mul(face.normal,.015))}:this.moveGeometry(plane,target,true);
   }
   renderedSolid(solids,x,y,z){return this.solid(solids,x,y,z)&&(!this.layerFocus||z>=this.focusLayer&&z<=this.focusLayer+1)}
   cellFaceGeometry(cell,normal){const center=vec(cell.x,cell.y,cell.z+.5);let u,v;if(normal.x){u=vec(0,normal.x>0?1:-1,0);v=vec(0,0,1)}else if(normal.y){u=vec(normal.y>0?-1:1,0,0);v=vec(0,0,1)}else{u=vec(1,0,0);v=vec(0,normal.z>0?1:-1,0)}return{center:add(center,mul(normal,.5)),u,v,normal}}
@@ -150,7 +157,7 @@ export class WorldRenderer {
       const {target,plane,true3D}=move,out=model.previewMove(move),excavation=out===Outcome.EXCAVATION;
       const col=out===Outcome.FATAL?color(255,76,86,215):(excavation||out===Outcome.CRATER)?color(255,185,72,210):color(72,245,209,190);
       if(!excavation&&(true3D||model.selected?.kind===Kind.GENERAL)){mesh.box(vec(target.x,target.y,target.z+.49),vec(.34,.34,.34),col,true);continue}
-      const g=this.moveGeometry(plane,target,excavation),h=.39;
+      const g=excavation&&model.selected?.kind===Kind.GENERAL?this.generalDigGeometry(model,target,plane):this.moveGeometry(plane,target,excavation),h=.39;
       const a=sub(sub(g.center,mul(g.u,h)),mul(g.v,h)),b=add(sub(g.center,mul(g.v,h)),mul(g.u,h)),c=add(add(g.center,mul(g.u,h)),mul(g.v,h)),d=add(sub(g.center,mul(g.u,h)),mul(g.v,h));
       if(dot(cross(sub(b,a),sub(c,a)),g.normal)>=0)mesh.quad(a,b,c,d,col,true);else mesh.quad(d,c,b,a,col,true);mesh.planeFrame(add(g.center,mul(g.normal,.006)),g.u,g.v,.78,shade(col,1.3),.025,g.normal);
     }
@@ -179,6 +186,11 @@ export class WorldRenderer {
         if (!(p.generalComponents & component)) continue;
         const angle = TAU * index / components.length;
         mesh.sphere(add(belt,vec(.25*Math.cos(angle),.25*Math.sin(angle),.16)),.073,8,6,trim,transparent);
+      }
+      if (p.promoted) {
+        const gold=alpha(color(255,204,104),o),crown=add(at,vec(0,0,.78));
+        mesh.cylinder(crown,.12,.045,8,gold,transparent);
+        mesh.sphere(add(crown,vec(0,0,.085)),.054,8,6,gold,transparent);
       }
       return;
     }

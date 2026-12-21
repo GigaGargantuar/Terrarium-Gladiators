@@ -480,7 +480,7 @@ public sealed class Game1 : Game
         {
             if (_model.PendingPromotionPieceId is not null) _model.Promote(PieceKind.Queen);
             _positionVersion++;
-            StartTransition(move.PieceId, from, terrainBefore, minesBefore, cluesBefore, piecesBefore);
+            StartTransition(moving, from, terrainBefore, minesBefore, cluesBefore, piecesBefore);
         }
         _botDelayRemaining = BotMoveDelay;
     }
@@ -541,7 +541,6 @@ public sealed class Game1 : Game
             if (target is { } destination)
             {
                 var moving = _model.Selected!;
-                var movingId = moving.Id;
                 var from = moving.Position;
                 var terrainBefore = (bool[,,])_model.Solids.Clone();
                 var minesBefore = (bool[,,])_model.Mines.Clone();
@@ -551,7 +550,7 @@ public sealed class Game1 : Game
                 if (_model.TryMove(destination.Target, split))
                 {
                     _positionVersion++;
-                    StartTransition(movingId, from, terrainBefore, minesBefore, cluesBefore, piecesBefore);
+                    StartTransition(moving, from, terrainBefore, minesBefore, cluesBefore, piecesBefore);
                 }
                 return;
             }
@@ -586,16 +585,18 @@ public sealed class Game1 : Game
     private (Int3 Cell, float Distance)? FindClickedCell(Point point) =>
         _world.PickCell(point.ToVector2(), _model.Solids, _model.Pieces);
 
-    private void StartTransition(int movingId, Int3 moveFrom, bool[,,] terrainBefore, bool[,,] minesBefore,
+    private void StartTransition(ChessPiece moving, Int3 moveFrom, bool[,,] terrainBefore, bool[,,] minesBefore,
         HashSet<Int3> cluesBefore, List<ChessPiece> piecesBefore)
     {
-        var splitStep = _model.LastFalls.FirstOrDefault(fall => fall.StartsWithMove && fall.Kind == PieceKind.General);
-        if (splitStep is not null && _model.Pieces.FirstOrDefault(piece => piece.Id == movingId) is { } remaining)
+        var movingId = moving.Id;
+        var splitStep = _model.LastFalls.FirstOrDefault(fall => fall.StartsWithMove &&
+            fall.Kind == PieceKind.General && fall.PieceId != moving.Id);
+        if (splitStep is not null)
         {
             var original = piecesBefore.First(piece => piece.Id == movingId);
             piecesBefore.Add(new ChessPiece { Id = splitStep.PieceId, Side = original.Side, Kind = PieceKind.General,
-                Position = moveFrom, GeneralComponents = original.GeneralComponents ^ remaining.GeneralComponents });
-            original.GeneralComponents = remaining.GeneralComponents;
+                Position = moveFrom, GeneralComponents = original.GeneralComponents ^ moving.GeneralComponents });
+            original.GeneralComponents = moving.GeneralComponents;
             movingId = splitStep.PieceId;
         }
 
@@ -637,6 +638,7 @@ public sealed class Game1 : Game
             var duration = fall.StartsWithMove ? .20f + distance * .045f : .24f + distance * .07f;
             _falls.Add(new FallVisual { Fall = fall, Delay = delay, Duration = duration });
             delays[fall.PieceId] = delay + duration;
+            if (fall.StartsWithMove && fall.PieceId == movingId) moveDuration = delay + duration;
             impactEnds[(fall.PieceId, fall.To)] = delay + duration;
         }
         _impactTime = Math.Max(.08f, _falls.Count == 0 ? .08f : _falls.Max(fall => fall.Delay + fall.Duration));
@@ -834,7 +836,7 @@ public sealed class Game1 : Game
         {
             null => "No piece selected",
             { Kind: PieceKind.General } general =>
-                $"General {TerrariumModel.GeneralComponentId(general.GeneralComponents)}  ·  {TerrariumModel.CellName(general.Position)}",
+                $"General {TerrariumModel.GeneralComponentId(general.GeneralComponents)}{(general.Promoted ? " / LOCKED" : "")}  ·  {TerrariumModel.CellName(general.Position)}",
             var piece => $"{piece.Kind}{(piece.Promoted ? " / TRUE 3D" : piece.PawnOrigin ? " / RETURN HOME" : "")}  ·  {TerrariumModel.CellName(piece.Position)}"
         };
         DrawText(selection, new Vector2(1090, 183), new Color(139, 170, 173), .55f);
@@ -916,8 +918,10 @@ public sealed class Game1 : Game
         DrawHelpStep(2, 350, 340, "MOVE THE CAMERA", "Drag X/Y to orbit, use Up / Down to shift Z, and scroll outside layer focus to zoom.");
         DrawHelpStep(3, 350, 413, "ISOLATE DEPTH", "Middle-click, then scroll through adjacent two-layer windows. Other layers are hidden.");
         DrawHelpStep(4, 350, 486, "CLIMB OR EXCAVATE", "Pawns hop vertically anywhere; YZ climbs and upward digging still use walls.");
+        DrawText("Generals excavate in any direction their mask allows.", new Vector2(417, 533), new Color(143, 165, 166), .49f);
         DrawHelpStep(5, 350, 559, "CUSHION IMPACT", "Floating Generals can sink on impact. Each absorbs three cells of fall damage.");
-        DrawHelpStep(6, 350, 632, "COMBINE GENERALS", "Move onto a disjoint ally to merge. Shift-click a move to split off its component.");
+        DrawHelpStep(6, 350, 632, "COMBINE AND PROMOTE", "Move onto a disjoint ally to merge. Shift-click a move to split off its component.");
+        DrawText("At the enemy back rank one component advances and locks into 1-1-1.", new Vector2(417, 679), new Color(143, 165, 166), .49f);
         DrawText("Press H / Esc to return", new Vector2(350, 726), new Color(233, 222, 194), .58f);
     }
 

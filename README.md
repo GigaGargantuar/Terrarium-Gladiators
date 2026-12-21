@@ -115,10 +115,15 @@ a safe landing.
   and queen the mask is `1-1-1`. Above bishops it is orthogonal (`0-0-1`), above
   knights it is plane-diagonal (`0-1-0`), and above rooks it is space-diagonal (`1-0-0`).
 - Generals float and can step one cell in each direction allowed by their mask,
-  across all movement planes. Terrain blocks them. Move into a friendly General
+  across all movement planes. They can excavate and enter a solid cell one step
+  away in any enabled direction, including downward. Move into a friendly General
   with no component in common to merge their masks. In split mode, the direction
   selects the component that moves, captures, or merges. The other components
   stay at the original cell. Both merging and splitting take a turn.
+- A General moving onto the enemy back rank at any elevation promotes automatically
+  to `1-1-1` and can no longer split. A compound sends the component that can reach
+  the destination, leaving the rest and any riders at the source. A friendly piece
+  occupying the destination blocks promotion.
 - A General carries ordinary pieces when it moves. A General above another mover
   floats in place. An orthogonal General can capture an enemy directly above it.
 - Rook, Bishop, Queen, King, and Knight movement rotates into the chosen plane.
@@ -164,7 +169,7 @@ a safe landing.
   terrain intact.
 - A falling piece that collides with a mine is destroyed at that contact point;
   its projectile path ends immediately and cannot continue through the blast.
-- Non-pawns may excavate reachable solid cells on their own Z level or above.
+- Conventional non-pawns may excavate reachable solid cells on their own Z level or above.
   Rooks, Bishops, and Queens stop one cell before the excavated cell; Knights
   excavate without moving; Kings enter the newly opened cell immediately.
 - Unsupported drops of one cell are safe and allow pieces to form towers.

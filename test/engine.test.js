@@ -62,8 +62,8 @@ test("General components authorize exactly their one-cell directions on every pl
     }
   }
 
-  game.setSolid(3, 3, 7, true);
-  assert.ok(!game.legalMoves(piece).some(move => move.x === 3 && move.y === 3 && move.z === 7));
+  game.setSolid(3, 3, 8, true);
+  assert.ok(!game.legalMoves(piece).some(move => move.x === 3 && move.y === 3 && move.z === 8));
   game.select(piece.id);
   assert.equal(game.tryMove(v(3, 4, 7)), true);
   assert.equal(game.pieceAt(v(3, 4, 7)), piece, "the General floats after a move");
@@ -195,6 +195,172 @@ test("a split component can capture or merge in the direction of its step", () =
     assert.equal(game.pieceAt(destination)?.generalComponents,
       ORTHOGONAL | (occupant.generalComponents ?? 0));
     assert.ok(!game.pieces.includes(occupant));
+  }
+});
+
+test("an elementary General promotes on the enemy back rank and remains locked", () => {
+  const { ORTHOGONAL, PLANE_DIAGONAL, SPACE_DIAGONAL } = GeneralComponent;
+  for (const [side, originY, enemyRank, component, x] of [
+    [Side.WHITE, 6, 7, ORTHOGONAL, 3],
+    [Side.BLACK, 1, 0, PLANE_DIAGONAL, 4],
+  ]) {
+    const opponent = side === Side.WHITE ? Side.BLACK : Side.WHITE;
+    const piece = general(1, side, component, 3, originY, 11);
+    const reply = general(2, opponent, ORTHOGONAL, 6, 3, 11);
+    const game = tacticalPosition([piece, reply], side);
+    const destination = v(x, enemyRank, 11);
+    game.select(piece.id);
+    assert.equal(game.tryMove(destination), true);
+    assert.equal(game.pieceAt(destination), piece, "elementary promotion keeps the mover's ID");
+    assert.equal(piece.generalComponents, ORTHOGONAL | PLANE_DIAGONAL | SPACE_DIAGONAL);
+    assert.equal(piece.promoted, true);
+    assert.equal(game.pendingPromotionPieceId, null);
+    assert.equal(game.turn, opponent);
+
+    const copy = game.cloneForBotSearch(), cloned = copy.pieceAt(destination);
+    assert.equal(cloned.generalComponents, piece.generalComponents);
+    assert.equal(cloned.promoted, true);
+    assert.deepEqual(copy.legalMoves(cloned, true, true), []);
+
+    game.select(reply.id);
+    assert.ok(game.tryMove(v(6, 4, 11)));
+    game.select(piece.id);
+    const backOut = v(x, originY, 11);
+    assert.ok(game.visibleMoves().some(({ target }) => target.y === originY));
+    assert.deepEqual(game.visibleMoves(new Set(), true), []);
+    assert.equal(game.tryMove(backOut, true), false);
+    assert.ok(game.tryMove(backOut));
+    assert.equal(piece.promoted, true);
+    assert.deepEqual(game.legalMoves(piece, true, true), []);
+  }
+});
+
+test("compound General promotion detaches only the component that reaches the target", () => {
+  const { ORTHOGONAL, PLANE_DIAGONAL, SPACE_DIAGONAL } = GeneralComponent;
+  const full = ORTHOGONAL | PLANE_DIAGONAL | SPACE_DIAGONAL;
+  for (const [side, fromY, mask, direction, destination] of [
+    [Side.WHITE, 6, ORTHOGONAL | PLANE_DIAGONAL, ORTHOGONAL, v(3, 7, 8)],
+    [Side.BLACK, 1, full, PLANE_DIAGONAL, v(4, 0, 8)],
+    [Side.WHITE, 6, full, SPACE_DIAGONAL, v(4, 7, 9)],
+  ]) {
+    const origin = v(3, fromY, 8);
+    const compound = general(1, side, mask, origin.x, origin.y, origin.z);
+    const rider = tacticalPiece(2, side, Kind.BISHOP, 3, fromY, 9);
+    const enemy = tacticalPiece(3, side === Side.WHITE ? Side.BLACK : Side.WHITE,
+      Kind.BISHOP, destination.x, destination.y, destination.z);
+    const game = tacticalPosition([compound, rider, enemy], side);
+    const detachedId = game.nextId;
+    game.select(compound.id);
+    assert.ok(game.tryMove(destination));
+    assert.equal(game.pieceAt(origin), compound);
+    assert.equal(compound.generalComponents, mask & ~direction);
+    assert.ok(!compound.promoted);
+    assert.deepEqual(rider.position, v(3, fromY, 9));
+    assert.ok(!game.pieces.includes(enemy));
+    const promoted = game.pieceAt(destination);
+    assert.equal(promoted.id, detachedId);
+    assert.equal(promoted.generalComponents, full);
+    assert.equal(promoted.promoted, true);
+    assert.deepEqual(game.legalMoves(promoted, true, true), []);
+
+    assert.ok(game.undo());
+    assert.equal(game.pieceAt(origin).generalComponents, mask);
+    assert.ok(!game.pieceAt(origin).promoted);
+    assert.equal(game.pieceAt(destination).id, enemy.id);
+    assert.equal(game.nextId, detachedId);
+    assert.ok(game.tryMove(destination, true));
+    assert.equal(game.pieceAt(destination).id, detachedId);
+    assert.equal(game.pieceAt(destination).promoted, true);
+  }
+});
+
+test("a compatible ally still blocks entry into the General promotion area", () => {
+  const { ORTHOGONAL, PLANE_DIAGONAL, SPACE_DIAGONAL } = GeneralComponent;
+  for (const mask of [ORTHOGONAL, ORTHOGONAL | PLANE_DIAGONAL]) {
+    const piece = general(1, Side.WHITE, mask, 3, 6, 8);
+    const ally = general(2, Side.WHITE, SPACE_DIAGONAL, 3, 7, 8);
+    const game = tacticalPosition([piece, ally], Side.WHITE);
+    game.select(piece.id);
+    assert.ok(!game.visibleMoves().some(({ target }) => target.x === 3 && target.y === 7 && target.z === 8));
+    assert.equal(game.tryMove(ally.position), false);
+    assert.equal(game.tryMove(ally.position, true), false);
+    assert.equal(piece.generalComponents, mask);
+    assert.equal(ally.generalComponents, SPACE_DIAGONAL);
+    assert.equal(game.history.length, 0);
+  }
+});
+
+test("Generals excavate and enter adjacent terrain in each enabled pattern", () => {
+  const { ORTHOGONAL, PLANE_DIAGONAL, SPACE_DIAGONAL } = GeneralComponent;
+  for (const [component, destination, filter] of [
+    [ORTHOGONAL, v(3, 3, 5), Plane.XZ],
+    [ORTHOGONAL, v(4, 3, 6), Plane.XY],
+    [PLANE_DIAGONAL, v(3, 2, 7), Plane.YZ],
+    [SPACE_DIAGONAL, v(4, 4, 5), TRUE_3D],
+  ]) {
+    const piece = general(1, Side.WHITE, component, 3, 3, 6);
+    const game = tacticalPosition([piece], Side.WHITE);
+    const nextCell = v(3, 3, 8);
+    const differentPattern = component === ORTHOGONAL ? v(4, 4, 6) : v(2, 3, 6);
+    for (const { x, y, z } of [destination, nextCell, differentPattern]) game.setSolid(x, y, z, true);
+    game.select(piece.id);
+    const moves = game.visibleMoves(new Set([filter]));
+    const dig = moves.find(({ target }) => target.x === destination.x && target.y === destination.y && target.z === destination.z);
+    assert.ok(dig);
+    assert.equal(game.previewMove(dig), Outcome.EXCAVATION);
+    assert.equal(game.isExcavationTarget(differentPattern), false);
+    assert.equal(game.tryMove(differentPattern), false);
+    assert.equal(game.tryMove(nextCell), false);
+    assert.ok(game.tryMove(dig.target));
+    assert.equal(game.pieceAt(destination), piece);
+    assert.equal(game.isSolid(destination), false);
+    assert.equal(game.isSolid(differentPattern), true);
+    assert.equal(game.isSolid(nextCell), true);
+    assert.ok(game.undo());
+    assert.equal(game.pieceAt(v(3, 3, 6)).id, piece.id);
+    assert.equal(game.isSolid(destination), true);
+  }
+});
+
+test("a compound General can excavate into promotion and mines can stop it at contact", () => {
+  const { ORTHOGONAL, PLANE_DIAGONAL, SPACE_DIAGONAL } = GeneralComponent;
+  for (const mined of [false, true]) {
+    const compound = general(1, Side.WHITE, ORTHOGONAL | SPACE_DIAGONAL, 3, 6, 4);
+    const rider = tacticalPiece(2, Side.WHITE, Kind.BISHOP, 3, 6, 5);
+    const terrain = v(4, 7, 3);
+    const game = tacticalPosition([compound, rider], Side.WHITE);
+    game.setSolid(3, 6, 3, true);
+    game.setSolid(terrain.x, terrain.y, terrain.z, true);
+    game.minesweeperEnabled = mined;
+    if (mined) game.mines[game.solidIndex(terrain.x, terrain.y, terrain.z)] = 1;
+    const detachedId = game.nextId;
+    game.select(compound.id);
+    const dig = game.visibleMoves(new Set([TRUE_3D])).find(({ target }) => target.x === terrain.x && target.y === terrain.y && target.z === terrain.z);
+    assert.ok(dig);
+    assert.equal(game.previewMove(dig), Outcome.EXCAVATION, "the preview does not reveal the mine");
+    assert.ok(game.tryMove(terrain));
+    assert.equal(game.isSolid(terrain), false);
+    assert.equal(game.solidAt(3, 6, 3), true);
+    assert.equal(game.turn, Side.BLACK);
+    if (mined) {
+      assert.deepEqual(game.pieces.map(piece => piece.id), [rider.id]);
+      assert.deepEqual(rider.position, v(3, 6, 4));
+      assert.equal(game.mineAt(terrain.x, terrain.y, terrain.z), false);
+      assert.ok(game.lastPieceRemovals.some(removal => removal.pieceId === detachedId));
+      assert.ok(game.lastFalls.some(fall => fall.pieceId === detachedId && fall.perished && fall.to.z === terrain.z));
+    } else {
+      assert.equal(game.pieceAt(terrain).id, detachedId);
+      assert.equal(game.pieceAt(terrain).promoted, true);
+      assert.equal(game.pieceAt(terrain).generalComponents, ORTHOGONAL | PLANE_DIAGONAL | SPACE_DIAGONAL);
+      assert.equal(compound.generalComponents, ORTHOGONAL);
+      assert.deepEqual(rider.position, v(3, 6, 5));
+    }
+    assert.ok(game.undo());
+    assert.equal(game.pieceAt(v(3, 6, 4)).generalComponents, ORTHOGONAL | SPACE_DIAGONAL);
+    assert.equal(game.pieceAt(v(3, 6, 5)).id, rider.id);
+    assert.equal(game.isSolid(terrain), true);
+    assert.equal(game.mineAt(terrain.x, terrain.y, terrain.z), mined);
+    assert.equal(game.nextId, detachedId);
   }
 });
 

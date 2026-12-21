@@ -280,6 +280,7 @@ public sealed class TerrariumBot
                     .Select(target => new BotMove(piece.Id, plane, target)));
                 if (TerrariumModel.CanSplit(piece))
                     moves.AddRange(position.LegalMoves(piece, split: true)
+                        .Where(target => !TerrariumModel.SplitsToPromote(piece, target))
                         .Select(target => new BotMove(piece.Id, plane, target, Split: true)));
             }
         }

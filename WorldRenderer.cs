@@ -496,6 +496,18 @@ public sealed class WorldRenderer : IDisposable
                 var pip = rim + new Vector3(MathF.Cos(angle) * .19f, MathF.Sin(angle) * .19f, .12f);
                 AddSphere(pip, .075f, 8, 6, p.GeneralComponents.HasFlag(component) ? trim : dark, transparent);
             }
+            if (p.Promoted)
+            {
+                var gold = ApplyOpacity(new Color(255, 205, 112), opacity);
+                var generalCrown = rim + new Vector3(0, 0, .24f);
+                AddRing(generalCrown, .16f, .045f, 12, gold, transparent);
+                for (var i = 0; i < 3; i++)
+                {
+                    var angle = i * MathHelper.TwoPi / 3f;
+                    AddBox(generalCrown + new Vector3(MathF.Cos(angle) * .12f, MathF.Sin(angle) * .12f, .035f),
+                        new Vector3(.06f, .06f, .10f), gold, transparent);
+                }
+            }
             return;
         }
 

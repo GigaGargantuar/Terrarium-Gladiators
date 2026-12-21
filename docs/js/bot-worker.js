@@ -1,4 +1,4 @@
-import { TerrariumModel, chooseBotMove } from "./engine.js";
+import { TerrariumModel, chooseBotMove } from "./engine.js?v=general-promotion";
 
 self.addEventListener("message", event => {
   const { version, state } = event.data;

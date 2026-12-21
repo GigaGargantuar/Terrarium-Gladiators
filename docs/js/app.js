@@ -1,12 +1,12 @@
-import { TerrariumModel, Side, Kind, Plane, TRUE_3D, GeneralComponent, prepareBotTurn } from "./engine.js";
-import { WorldRenderer } from "./webgl-renderer.js";
+import { TerrariumModel, Side, Kind, Plane, TRUE_3D, GeneralComponent, canSplitGeneral, prepareBotTurn } from "./engine.js?v=general-promotion";
+import { WorldRenderer } from "./webgl-renderer.js?v=general-promotion";
 import { PeerSession } from "./p2p.js";
 
 const model=new TerrariumModel(),canvas=document.querySelector("#board"),renderer=new WorldRenderer(canvas);
 const ui={turn:document.querySelector("#turn-label"),message:document.querySelector("#message"),selected:document.querySelector("#selected-piece"),mode:document.querySelector("#mode-select"),role:document.querySelector("#role-note"),mine:document.querySelector("#minesweeper-toggle"),botMarksRow:document.querySelector("#bot-marks-toggle-row"),botMarks:document.querySelector("#bot-marks-toggle"),scout:document.querySelector("#scout-controls"),scoutPattern:document.querySelector("#scout-pattern"),scoutButton:document.querySelector("#scout-button"),layer:document.querySelector("#layer-toggle"),depth:document.querySelector("#depth-slider"),depthOut:document.querySelector("#depth-output"),camera:document.querySelector("#camera-readout"),help:document.querySelector("#help-dialog"),promotion:document.querySelector("#promotion-dialog"),thinking:document.querySelector("#thinking"),deselect:document.querySelector(".deselect-note"),sidebar:document.querySelector(".sidebar"),networkTools:document.querySelector("#network-tools"),networkSummary:document.querySelector("#network-summary"),networkLeave:document.querySelector("#network-leave-button"),multiplayer:document.querySelector("#multiplayer-dialog"),multiplayerStatus:document.querySelector("#multiplayer-status"),multiplayerClose:document.querySelector("#multiplayer-close"),peerStart:document.querySelector("#peer-start"),hostStage:document.querySelector("#host-connection"),joinStage:document.querySelector("#join-connection"),hostButton:document.querySelector("#host-game-button"),joinButton:document.querySelector("#join-game-button"),inviteCode:document.querySelector("#peer-invite-code"),responseInput:document.querySelector("#peer-response-input"),hostInput:document.querySelector("#peer-host-input"),responseCode:document.querySelector("#peer-response-code"),copyInvite:document.querySelector("#copy-invite-button"),copyResponse:document.querySelector("#copy-response-button"),acceptResponse:document.querySelector("#accept-response-button"),createResponse:document.querySelector("#create-response-button"),multiplayerReturn:document.querySelector("#multiplayer-return-button"),undo:document.querySelector("#undo-button"),restart:document.querySelector("#restart-button")};
 let botWorker=null,botTimer=null,positionVersion=0,dirty=true,lastTime=performance.now(),pointerStart=null,pointerLast=null,dragging=false;
 const MatchMode=Object.freeze({PVP:"pvp",PVBOT:"pvbot",BOTVBOT:"botvbot",P2P:"p2p"});
-const P2P_PROTOCOL = 3;
+const P2P_PROTOCOL = 4;
 const splitButton = document.querySelector("#split-general");
 const filterButtons = [...document.querySelectorAll("[data-move-filter]")];
 const filtersByKey = [Plane.YZ, Plane.XZ, Plane.XY, TRUE_3D];
@@ -22,11 +22,8 @@ const isBotTurn=()=>matchMode===MatchMode.BOTVBOT||(matchMode===MatchMode.PVBOT&
 const isHumanTurn=()=>matchMode===MatchMode.P2P?p2pConnected&&p2pPeerReady&&model.turn===p2pLocalSide:!isBotTurn();
 const sideName=side=>side.toUpperCase();
 const layerLabel=()=>`Z${String(renderer.focusLayer).padStart(2,"0")}–${String(renderer.focusLayer+1).padStart(2,"0")}`;
-const compoundSelected = () => {
-  const piece = model.selected;
-  return piece?.kind === Kind.GENERAL && (piece.generalComponents & (piece.generalComponents - 1)) !== 0;
-};
-const splitMode = () => compoundSelected() && (splitModifier || splitGeneralId === model.selectedId);
+const splitAvailable = () => canSplitGeneral(model.selected);
+const splitMode = () => splitAvailable() && (splitModifier || splitGeneralId === model.selectedId);
 const componentId = mask => [GeneralComponent.SPACE_DIAGONAL, GeneralComponent.PLANE_DIAGONAL, GeneralComponent.ORTHOGONAL]
   .map(component => Number((mask & component) !== 0)).join("-");
 const filterSide = () => matchMode === MatchMode.P2P ? p2pLocalSide
@@ -58,7 +55,7 @@ function releaseMoveFilter(source) {
 }
 
 function startBotWorker(){
-  botWorker?.terminate();botWorker=new Worker(new URL("./bot-worker.js",import.meta.url),{type:"module"});
+  botWorker?.terminate();botWorker=new Worker(new URL("./bot-worker.js?v=general-promotion",import.meta.url),{type:"module"});
   botWorker.addEventListener("message",event=>{
     const {version,move}=event.data;if(version!==positionVersion||!isBotTurn())return;
     if(!move){model.message=`${sideName(model.turn)} bot has no legal move.`;ui.thinking.hidden=true;syncUI();return}
@@ -89,6 +86,7 @@ function startTransition(movingId,moveFrom,terrainBefore,minesBefore,cluesBefore
     const delay=fall.startsWithMove?(delays.get(fall.pieceId)||0):Math.max(moveDuration,delays.get(fall.pieceId)||0,arrival?arrival.delay+arrival.duration:0);
     const duration=fall.startsWithMove ? .20+distance*.045 : .24+distance*.07;
     falls.push({fall:{...fall,from:{...fall.from},to:{...fall.to}},delay,duration,elapsed:0});delays.set(fall.pieceId,delay+duration);
+    if(fall.startsWithMove&&fall.pieceId===movingId)moveDuration=delay+duration;
   }
   impactTime=Math.max(.08,falls.length?Math.max(...falls.map(f=>f.delay+f.duration)):.08);dirty=true;
   const contactBreakCounts=new Map(),contactTimes=new Map();
@@ -118,10 +116,10 @@ function updateTransition(dt){if(!transitionActive())return;transitionElapsed+=d
 function syncUI(){
   const botThinking=!ui.thinking.hidden,p2pWaiting=matchMode===MatchMode.P2P&&(!p2pConnected||!p2pPeerReady);ui.turn.textContent=model.winner?`${sideName(model.winner)} WINS`:p2pWaiting?"P2P NOT CONNECTED":botThinking?`${sideName(model.turn)} BOT THINKING`:`${sideName(model.turn)} TO MOVE`;ui.turn.classList.toggle("black",model.turn===Side.BLACK&&!model.winner);
   ui.message.textContent=model.message;const piece=model.selected,promotionStatus=piece?.promoted?" ✦ TRUE 3D":piece?.pawnOrigin?" ↩ RETURN HOME":"";
-  const pieceLabel=piece?.kind===Kind.GENERAL?`General ${componentId(piece.generalComponents)}`:`${piece?.kind}${promotionStatus}`;
+  const pieceLabel=piece?.kind===Kind.GENERAL?`General ${componentId(piece.generalComponents)}${piece.promoted?" · PROMOTED":""}`:`${piece?.kind}${promotionStatus}`;
   ui.selected.textContent=piece?`${pieceLabel}  ·  ${TerrariumModel.cellName(piece.position)}`:"No piece selected";
   if (splitGeneralId !== model.selectedId) splitGeneralId = null;
-  splitButton.hidden = !compoundSelected() || !isHumanTurn() || transitionActive();
+  splitButton.hidden = !splitAvailable() || !isHumanTurn() || transitionActive();
   splitButton.setAttribute("aria-pressed", String(splitMode()));
   ui.thinking.innerHTML=`<i></i> ${sideName(model.turn)} BOT THINKING`;
   ui.role.textContent=matchMode===MatchMode.P2P?(p2pPeerReady?`Direct P2P · You are ${sideName(p2pLocalSide)}`:`P2P multiplayer · ${p2pStatus}`):matchMode===MatchMode.PVP?"Same-device PvP · pass control each turn":matchMode===MatchMode.BOTVBOT?"Bot vs Bot · spectator mode":"You are White · Black is the bot";
@@ -212,11 +210,12 @@ function queueBot(){
 function playMove(target, split) {
   const moving = model.selected;
   if (!moving) return false;
-  const movingId = split ? model.nextId : moving.id, from = { ...moving.position };
+  const detaches = model.splitsGeneralOnMove(moving, target, split);
+  const movingId = detaches ? model.nextId : moving.id, from = { ...moving.position };
   const beforeSolids = model.solids.slice(), beforeMines = model.mines.slice();
   const beforeClues = new Set(model.revealedClues), beforePieces = clonePieces(model.pieces);
   if (!model.tryMove(target, split)) return false;
-  if (split) {
+  if (detaches) {
     const original = beforePieces.find(piece => piece.id === moving.id);
     beforePieces.push({ ...original, id: movingId, generalComponents: original.generalComponents ^ moving.generalComponents });
     original.generalComponents = moving.generalComponents;
@@ -281,14 +280,14 @@ ui.copyInvite.addEventListener("click",()=>copyPeerCode(ui.inviteCode,ui.copyInv
 ui.networkLeave.addEventListener("click",reset);ui.multiplayerClose.addEventListener("click",closeP2PDialog);ui.multiplayerReturn.addEventListener("click",()=>ui.multiplayer.close());
 ui.multiplayer.addEventListener("cancel",event=>{if(!p2pConnected){event.preventDefault();cancelP2PSetup()}});
 splitButton.addEventListener("click",()=>{
-  if(!compoundSelected()||!isHumanTurn()||transitionActive())return;
+  if(!splitAvailable()||!isHumanTurn()||transitionActive())return;
   splitGeneralId=splitGeneralId===model.selectedId?null:model.selectedId;
   syncUI();
 });
 function setSplitModifier(held) {
   if (splitModifier === held) return;
   splitModifier = held;
-  if (compoundSelected()) syncUI();
+  if (splitAvailable()) syncUI();
 }
 window.addEventListener("keyup",e=>{if(e.key==="Shift")setSplitModifier(false);releaseMoveFilter(e.code)});
 window.addEventListener("blur",()=>{setSplitModifier(false);heldMoveFilters.clear();syncMoveFilters()});

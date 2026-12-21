@@ -59,6 +59,9 @@ public sealed class ScanObservation
 
 public sealed class TerrariumModel
 {
+    private const GeneralComponent FullGeneralMask = GeneralComponent.SpaceDiagonal |
+        GeneralComponent.PlaneDiagonal | GeneralComponent.Orthogonal;
+
     private static readonly (Int3 Offset, GeneralComponent Component)[] GeneralSteps =
         (from x in new[] { -1, 0, 1 }
          from y in new[] { -1, 0, 1 }
@@ -283,13 +286,12 @@ public sealed class TerrariumModel
 
     private void AddGenerals(Side side, int homeY)
     {
-        const GeneralComponent compound = GeneralComponent.SpaceDiagonal | GeneralComponent.PlaneDiagonal | GeneralComponent.Orthogonal;
         GeneralComponent[] canopy =
         [
             GeneralComponent.SpaceDiagonal,
             GeneralComponent.PlaneDiagonal,
             GeneralComponent.Orthogonal,
-            compound, compound,
+            FullGeneralMask, FullGeneralMask,
             GeneralComponent.Orthogonal,
             GeneralComponent.PlaneDiagonal,
             GeneralComponent.SpaceDiagonal
@@ -316,7 +318,7 @@ public sealed class TerrariumModel
         }
         SelectedId = id;
         Message = piece.Kind == PieceKind.General
-            ? $"{piece.Side} General selected. Components {GeneralComponentId(piece.GeneralComponents)}."
+            ? $"{piece.Side} General selected. Components {GeneralComponentId(piece.GeneralComponents)}{(piece.Promoted ? " (locked)" : "")}."
             : $"{piece.Side} {piece.Kind} selected.";
         return true;
     }
@@ -378,12 +380,22 @@ public sealed class TerrariumModel
             {
                 if (!piece.GeneralComponents.HasFlag(component)) continue;
                 var target = piece.Position + offset;
-                if (!IsInside(target) || IsSolid(target)) continue;
+                if (!IsInside(target)) continue;
+
+                var promotes = PromotesGeneral(piece, target);
+                var detaches = split || (promotes && CanSplit(piece));
                 var occupant = PieceAt(target);
-                if (occupant is null || occupant.Side != piece.Side || carried.Contains(occupant.Id) ||
-                    CanMerge(split ? component : piece.GeneralComponents, occupant)) result.Add(target);
+                if (occupant is not null && occupant.Side == piece.Side)
+                {
+                    if (promotes) continue;
+                    var movesWithTower = !detaches && carried.Contains(occupant.Id);
+                    if (!movesWithTower && !CanMerge(piece, occupant, detaches ? component : piece.GeneralComponents))
+                        continue;
+                }
+
+                if (detaches || CanTransportTower(piece, target)) result.Add(target);
             }
-            return split ? result : result.Where(target => CanTransportTower(piece, target)).ToList();
+            return result;
         }
 
         var (a, b) = PlaneAxes(Plane);
@@ -433,12 +445,19 @@ public sealed class TerrariumModel
         return result.Distinct().Where(target => CanTransportTower(piece, target)).ToList();
     }
 
-    public static bool CanSplit(ChessPiece? piece) => piece is { Kind: PieceKind.General } &&
+    public static bool CanSplit(ChessPiece? piece) => piece is { Kind: PieceKind.General, Promoted: false } &&
         piece.GeneralComponents is not (GeneralComponent.None or GeneralComponent.Orthogonal or
             GeneralComponent.PlaneDiagonal or GeneralComponent.SpaceDiagonal);
 
-    private static bool CanMerge(GeneralComponent components, ChessPiece occupant) =>
-        components != GeneralComponent.None && occupant.Kind == PieceKind.General &&
+    internal static bool SplitsToPromote(ChessPiece piece, Int3 target) =>
+        CanSplit(piece) && PromotesGeneral(piece, target);
+
+    private static bool PromotesGeneral(ChessPiece piece, Int3 target) =>
+        piece is { Kind: PieceKind.General, Promoted: false } &&
+        target.Y == (piece.Side == Side.White ? 7 : 0);
+
+    private static bool CanMerge(ChessPiece mover, ChessPiece occupant, GeneralComponent components) =>
+        !mover.Promoted && !occupant.Promoted && components != GeneralComponent.None && occupant.Kind == PieceKind.General &&
         (components & occupant.GeneralComponents) == GeneralComponent.None;
 
     public static string GeneralComponentId(GeneralComponent components) =>
@@ -795,6 +814,7 @@ public sealed class TerrariumModel
         PushHistory();
         var from = piece.Position;
         var events = new List<string>();
+        split |= SplitsToPromote(piece, target);
         if (split)
         {
             var component = GeneralSteps.First(step => step.Offset == target - from).Component;
@@ -802,6 +822,7 @@ public sealed class TerrariumModel
             piece = new ChessPiece { Id = _nextId++, Side = piece.Side, Kind = PieceKind.General,
                 Position = from, GeneralComponents = component };
             Pieces.Add(piece);
+            LastFalls.Add(new PieceFallEvent(piece.Id, piece.Side, piece.Kind, from, target, false, true));
             events.Add($"Split off {GeneralComponentId(component)}.");
         }
 
@@ -821,7 +842,17 @@ public sealed class TerrariumModel
             RemoveTerrain(target, events, piece.Id);
             destination = MoveDestination(piece, target, true);
             events.Add($"{piece.Kind} excavated {CellName(target)}.");
-            if (!Pieces.Contains(piece)) { Message = string.Join("  ", events); return FinishMove(piece); }
+            if (!Pieces.Contains(piece))
+            {
+                if (piece.Kind == PieceKind.General)
+                {
+                    if (!split)
+                        LastFalls.Add(new PieceFallEvent(piece.Id, piece.Side, piece.Kind, from, target, false, true));
+                    if (Winner is null) ResolveGravity(events);
+                }
+                if (Winner is null) Message = string.Join("  ", events);
+                return FinishMove(piece);
+            }
         }
         else
         {
@@ -830,7 +861,7 @@ public sealed class TerrariumModel
             if (captured is null && piece.Kind == PieceKind.Pawn && previousEnPassantTarget == target &&
                 previousEnPassantPawnId is { } vulnerableId)
                 captured = Pieces.FirstOrDefault(candidate => candidate.Id == vulnerableId);
-            if (captured is not null && captured.Side == piece.Side && CanMerge(piece.GeneralComponents, captured))
+            if (captured is not null && captured.Side == piece.Side && CanMerge(piece, captured, piece.GeneralComponents))
             {
                 piece.GeneralComponents |= captured.GeneralComponents;
                 Pieces.Remove(captured);
@@ -860,8 +891,12 @@ public sealed class TerrariumModel
         }
         piece.Position = destination;
         piece.HasMoved = true;
-        if (split)
-            LastFalls.Add(new PieceFallEvent(piece.Id, piece.Side, piece.Kind, from, destination, false, true));
+        if (PromotesGeneral(piece, destination))
+        {
+            piece.GeneralComponents = FullGeneralMask;
+            piece.Promoted = true;
+            events.Add($"{piece.Side} General promoted to a locked 1-1-1 General.");
+        }
         foreach (var (member, carriedTo) in transport.Members)
         {
             var carriedFrom = member.Position;
@@ -915,7 +950,8 @@ public sealed class TerrariumModel
                 : $"{candidate.Side} {candidate.Kind} awakened its true-3D movement.");
         }
 
-        var moved = excavating ? $"{piece.Side} {piece.Kind} excavated along {Plane}." :
+        var moved = excavating ? $"{piece.Side} {piece.Kind} excavated " +
+            (piece.Kind == PieceKind.General ? $"{CellName(target)}." : $"along {Plane}.") :
             $"{piece.Side} {piece.Kind}: {CellName(from)} → {CellName(target)}" +
             (piece.Kind == PieceKind.General ? "." : $" on {Plane}.");
         if (Winner is null) Message = events.Count == 0 ? moved : moved + "  " + string.Join("  ", events);
@@ -1398,7 +1434,9 @@ public sealed class TerrariumModel
 
     private bool CanExcavate(ChessPiece piece, Int3 target)
     {
-        if (piece.Kind == PieceKind.General) return false;
+        if (piece.Kind == PieceKind.General)
+            return GeneralSteps.Any(step => step.Offset == target - piece.Position &&
+                piece.GeneralComponents.HasFlag(step.Component));
         if (piece.Kind != PieceKind.Pawn) return target.Z >= piece.Position.Z;
         return Plane != MovementPlane.XY && IsWallLatched(piece.Position) &&
                target == piece.Position + new Int3(0, 0, 1);
@@ -1410,7 +1448,7 @@ public sealed class TerrariumModel
         return piece.Kind switch
         {
             PieceKind.Knight => piece.Position,
-            PieceKind.King => target,
+            PieceKind.King or PieceKind.General => target,
             PieceKind.Rook or PieceKind.Bishop or PieceKind.Queen or PieceKind.Trishop => target - StepToward(piece.Position, target),
             _ => piece.Position
         };
