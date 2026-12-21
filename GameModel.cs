@@ -1460,6 +1460,18 @@ public sealed class TerrariumModel
 
     public bool IsExcavationTarget(Int3 p) => Selected is { } piece && IsSolid(p) && CanExcavate(piece, p);
 
+    internal ChessPiece? CapturablePiece(MoveOption move, bool split = false)
+    {
+        if (Selected is not { } piece || IsSolid(move.Target)) return null;
+        var occupant = PieceAt(move.Target);
+        if (occupant is null && piece.Kind == PieceKind.Pawn && move.Plane == MovementPlane.XY &&
+            EnPassantTarget == move.Target && EnPassantPawnId is { } pawnId)
+            occupant = Pieces.FirstOrDefault(candidate => candidate.Id == pawnId);
+        if (occupant is null || occupant.Side == piece.Side) return null;
+        return split || SplitsToPromote(piece, move.Target) || !UpwardCarriedIds(piece).Contains(occupant.Id)
+            ? occupant : null;
+    }
+
     private bool CanExcavate(ChessPiece piece, Int3 target)
     {
         if (piece.Kind == PieceKind.General)

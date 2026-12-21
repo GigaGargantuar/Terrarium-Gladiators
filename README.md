@@ -57,6 +57,11 @@ To run from source:
 dotnet run
 ```
 
+The standard Pawn, Knight, Bishop, Rook, Queen, and King use the supplied white
+and black GLB models in [`Content/Pieces/`](Content/Pieces/). The desktop build
+copies these assets beside the executable, and the browser edition loads the same
+files from the repository.
+
 Click a piece to show all legal moves, then click a highlighted destination.
 Open **Controls** for play modes, board settings, move details, and rules.
 **Move History** opens the previous position. Use **Left** or **Right** to step
@@ -83,6 +88,9 @@ Move colors predict the landing result: teal is an ordinary safe move, yellow
 is a direct excavation or a survivable crater-producing impact, and red means
 the moving piece cannot survive the fall. A General can turn a long drop into
 a safe landing.
+
+Hover over a legal dig to highlight the whole terrain cell. Hidden dig targets
+appear as small yellow cubes. Hover over a legal capture to tint the target piece red.
 
 - Hold `1` for the X plane (YZ), `2` for the Y plane (XZ), or `3` for the Z plane (XY).
   Hold several together to show moves in those planes.

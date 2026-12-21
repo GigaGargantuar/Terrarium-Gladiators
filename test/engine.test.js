@@ -233,6 +233,7 @@ test("a split component can capture or merge in the direction of its step", () =
     const compound = general(1, Side.WHITE, ORTHOGONAL | PLANE_DIAGONAL, source.x, source.y, source.z);
     const game = tacticalPosition([compound, occupant], Side.WHITE);
     game.select(compound.id);
+    assert.equal(game.capturablePiece({target:destination},true), occupant.side === Side.BLACK ? occupant : null);
     assert.equal(game.tryMove(destination, true), true);
     assert.equal(game.pieceAt(source)?.id, compound.id);
     assert.equal(game.pieceAt(source)?.generalComponents, PLANE_DIAGONAL);
@@ -714,9 +715,27 @@ test("a Pawn shifts an enemy directly above as cargo instead of capturing it", (
   game.setSolid(3,3,3,true);game.plane=Plane.XZ;
   const target={x:3,y:3,z:5};
   assert.ok(game.legalMoves(pawn).some(move=>move.x===target.x&&move.y===target.y&&move.z===target.z));
-  game.select(pawn.id);assert.equal(game.tryMove(target),true);
+  game.select(pawn.id);
+  assert.equal(game.capturablePiece({target}), null);
+  assert.equal(game.tryMove(target),true);
   assert.equal(game.pieces.some(piece=>piece.id===2),true);
   assert.ok(game.lastFalls.some(fall=>fall.pieceId===2&&fall.startsWithMove&&fall.to.z===6));
+});
+
+test("capture targeting resolves an en passant victim at its actual cell", () => {
+  const white = tacticalPiece(1, Side.WHITE, Kind.PAWN, 3, 4);
+  const black = tacticalPiece(2, Side.BLACK, Kind.PAWN, 4, 6);
+  black.hasMoved = false;
+  const game = tacticalPosition([white,black]);
+  game.select(black.id);
+  assert.ok(game.tryMove(v(4,4,0)));
+  game.select(white.id);
+  const capture = game.visibleMoves().find(({target})=>target.x===4&&target.y===5&&target.z===0);
+  assert.ok(capture);
+  assert.equal(game.pieceAt(capture.target), null);
+  assert.equal(game.capturablePiece(capture), black);
+  assert.ok(game.tryMove(capture.target));
+  assert.equal(game.pieces.includes(black), false);
 });
 
 test("moving the bottom piece carries its contiguous tower", () => {

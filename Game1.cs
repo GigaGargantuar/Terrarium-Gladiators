@@ -596,12 +596,8 @@ public sealed class Game1 : Game
 
         if (_model.Selected is not null)
         {
-            var target = _model.MoveOptions(ActiveMovementFilter(), split)
-                .Select(move => (Move: move, Distance: Vector2.Distance(point.ToVector2(), _world.ProjectTarget(_model, move))))
-                .Where(candidate => candidate.Distance < 30f)
-                .OrderBy(candidate => candidate.Distance)
-                .Select(candidate => (MoveOption?)candidate.Move)
-                .FirstOrDefault();
+            var moves = _model.MoveOptions(ActiveMovementFilter(), split);
+            var target = _world.PickMove(_model, moves, point.ToVector2(), split);
             if (target is { } destination)
             {
                 var moving = _model.Selected!;
@@ -820,9 +816,14 @@ public sealed class Game1 : Game
         DrawBackdrop();
         var split = IsSplitting(_oldKeyboard);
         var filter = ActiveMovementFilter();
-        var legalMoves = !IsViewingHistory && _preImpactTerrain is null && IsHumanTurn ? _model.MoveOptions(filter, split) : Array.Empty<MoveOption>();
+        var legalMoves = !IsViewingHistory && !_showHelp && _preImpactTerrain is null && IsHumanTurn
+            ? _model.MoveOptions(filter, split) : Array.Empty<MoveOption>();
+        var mouse = Mouse.GetState().Position;
+        var mousePoint = ToVirtualPoint(mouse);
+        Vector2? hoverPoint = IsActive && !_cameraDragging && mousePoint.X is >= 0 and < 1050 && mousePoint.Y is >= 0 and < WindowHeight
+            ? mousePoint.ToVector2() : null;
         _world.Draw(_historyPosition ?? _model, _preImpactTerrain, _preImpactMines, _preImpactClues,
-            RenderPieces(), legalMoves, _showBotMarks);
+            RenderPieces(), legalMoves, _showBotMarks, hoverPoint, split);
         DrawInterface(split, filter);
 
         GraphicsDevice.SetRenderTarget(null);
@@ -833,7 +834,7 @@ public sealed class Game1 : Game
         _spriteBatch.Draw(_sceneTarget, destination, Color.White);
         _spriteBatch.End();
         _spriteBatch.Begin(samplerState: SamplerState.PointClamp);
-        DrawSoftwareCursor(Mouse.GetState().Position);
+        DrawSoftwareCursor(mouse);
         _spriteBatch.End();
         base.Draw(gameTime);
     }
@@ -954,7 +955,7 @@ public sealed class Game1 : Game
                 split ? new Color(82, 241, 216) : new Color(129, 162, 167), .40f);
         for (var i = 0; i < MovementFilters.Length; i++)
             DrawFilterChip(_filterChips[i], MovementFilters[i].Label, filter.HasFlag(MovementFilters[i].Filter), i + 1);
-        DrawText("TEAL safe   ·   YELLOW crater/dig   ·   RED fatal", new Vector2(1090, 479), muted, .39f);
+        DrawText("TEAL safe   ·   AMBER dig/crater   ·   RED capture/fatal", new Vector2(1090, 479), muted, .38f);
 
         var status = IsViewingHistory ? "Press or hold Left and Right to browse moves. Esc returns to the live position." : _model.Message;
         DrawWrapped(status, new Rectangle(1090, 514, 282, 82), new Color(206, 214, 202), .53f, 19);

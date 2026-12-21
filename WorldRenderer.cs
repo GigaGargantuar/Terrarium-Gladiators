@@ -12,13 +12,20 @@ public sealed class WorldRenderer : IDisposable
 {
     private const float GeneralHalfSize = .31f;
     private const float GeneralRailWidth = .06f;
+    private const float MoveHintSize = .34f;
+    private static readonly Color ExcavationColor = new(255, 185, 72);
+    private static readonly Color CaptureColor = new(255, 76, 86);
 
     private readonly record struct Triangle(VertexPositionColor A, VertexPositionColor B, VertexPositionColor C, Vector3 Center);
+    private readonly record struct MoveHint(MoveOption Move, Vector3 Center, Vector3 U, Vector3 V,
+        Vector3 Normal, bool IsCube, bool IsHiddenExcavation);
 
     private readonly GraphicsDevice _graphics;
     private readonly BasicEffect _effect;
+    private readonly PieceModelLibrary _pieceModels;
     private readonly List<Triangle> _opaque = new(20_000);
     private readonly List<Triangle> _transparent = new(20_000);
+    private readonly List<Triangle> _overlay = new();
     private Viewport _worldViewport;
     private Matrix _view;
     private Matrix _projection;
@@ -39,6 +46,7 @@ public sealed class WorldRenderer : IDisposable
     public WorldRenderer(GraphicsDevice graphics)
     {
         _graphics = graphics;
+        _pieceModels = PieceModelLibrary.Load(System.IO.Path.Combine(AppContext.BaseDirectory, "Content", "Pieces"));
         _effect = new BasicEffect(graphics)
         {
             VertexColorEnabled = true,
@@ -50,19 +58,26 @@ public sealed class WorldRenderer : IDisposable
 
     public void Draw(TerrariumModel model, bool[,,]? terrainOverride, bool[,,]? mineOverride,
         IReadOnlySet<Int3>? clueOverride, IReadOnlyList<RenderPiece> pieces, IReadOnlyList<MoveOption> legalMoves,
-        bool showBotMarks)
+        bool showBotMarks, Vector2? hoverPoint = null, bool split = false)
     {
         UpdateCamera();
         _opaque.Clear();
         _transparent.Clear();
+        _overlay.Clear();
 
-        BuildTerrain(terrainOverride ?? model.Solids);
+        var solids = terrainOverride ?? model.Solids;
+        var hints = BuildHintGeometry(model, legalMoves);
+        var hoveredMove = hoverPoint is { } point ? PickMove(model, hints, point, split) : null;
+        var highlightedCell = hoveredMove is { } move && model.IsSolid(move.Target) &&
+            hints.Any(hint => hint.Move == move && !hint.IsHiddenExcavation) ? move.Target : (Int3?)null;
+        var highlightedPiece = hoveredMove is { } capture ? model.CapturablePiece(capture, split)?.Id : null;
+        BuildTerrain(solids, highlightedCell);
         BuildLayerGuide();
-        BuildCellMarks(model, terrainOverride ?? model.Solids, showBotMarks);
-        BuildClues(model, terrainOverride ?? model.Solids, mineOverride ?? model.Mines, clueOverride ?? model.RevealedClues);
-        BuildMoveHints(model, legalMoves);
+        BuildCellMarks(model, solids, showBotMarks);
+        BuildClues(model, solids, mineOverride ?? model.Mines, clueOverride ?? model.RevealedClues);
+        BuildMoveHints(model, hints, highlightedCell);
         foreach (var rendered in pieces.OrderBy(p => Vector3.DistanceSquared(p.Position, _cameraPosition)).Reverse())
-            BuildPiece(rendered, rendered.Piece.Id == model.SelectedId);
+            BuildPiece(rendered, rendered.Piece.Id == model.SelectedId, rendered.Piece.Id == highlightedPiece);
 
         var previousViewport = _graphics.Viewport;
         _graphics.Viewport = _worldViewport;
@@ -72,6 +87,7 @@ public sealed class WorldRenderer : IDisposable
 
         Flush(_opaque, BlendState.Opaque, DepthStencilState.Default, false);
         Flush(_transparent, BlendState.AlphaBlend, DepthStencilState.DepthRead, true);
+        Flush(_overlay, BlendState.AlphaBlend, DepthStencilState.None, true);
         _graphics.Viewport = previousViewport;
     }
 
@@ -85,13 +101,59 @@ public sealed class WorldRenderer : IDisposable
     public Vector2 ProjectTarget(TerrariumModel model, MoveOption move)
     {
         UpdateCamera();
-        var target = move.Target;
-        var excavation = model.IsSolid(target);
-        var center = !excavation && (move.IsTrue3D || model.Selected?.Kind == PieceKind.General)
-            ? new Vector3(target.X, target.Y, target.Z + .49f)
-            : MoveHintGeometry(move.Plane, target, excavation).Center;
+        var center = DescribeMoveHint(model, move).Center;
         var projected = _worldViewport.Project(center, _projection, _view, Matrix.Identity);
         return new Vector2(projected.X, projected.Y);
+    }
+
+    public MoveOption? PickMove(TerrariumModel model, IReadOnlyList<MoveOption> moves, Vector2 screen, bool split)
+    {
+        if (moves.Count == 0) return null;
+        UpdateCamera();
+        return PickMove(model, BuildHintGeometry(model, moves), screen, split);
+    }
+
+    private MoveOption? PickMove(TerrariumModel model, IReadOnlyList<MoveHint> hints, Vector2 screen, bool split)
+    {
+        if (hints.Count == 0) return null;
+        var (origin, direction) = ScreenRay(screen);
+        var ray = new Ray(origin, direction);
+        var terrain = PickCell(ray, model.Solids);
+        var piece = PickPiece(origin, direction, model.Pieces);
+        var terrainDistance = terrain?.Distance ?? float.MaxValue;
+        var pieceDistance = piece?.Distance ?? float.MaxValue;
+
+        if (piece is { } frontPiece && pieceDistance < terrainDistance)
+            foreach (var hint in hints)
+                if (model.CapturablePiece(hint.Move, split)?.Id == frontPiece.Piece.Id) return hint.Move;
+
+        MoveOption? hidden = null;
+        var hiddenDistance = float.MaxValue;
+        foreach (var hint in hints)
+        {
+            if (!hint.IsHiddenExcavation) continue;
+            var distance = HintDistance(ray, hint);
+            if (distance >= hiddenDistance) continue;
+            hidden = hint.Move;
+            hiddenDistance = distance;
+        }
+        if (hidden is not null) return hidden;
+
+        if (terrain is { } frontCell && terrainDistance < pieceDistance)
+            foreach (var hint in hints)
+                if (hint.Move.Target == frontCell.Cell && !hint.IsHiddenExcavation) return hint.Move;
+
+        MoveOption? nearest = null;
+        var nearestDistance = MathF.Min(terrainDistance, pieceDistance);
+        foreach (var hint in hints)
+        {
+            if (hint.IsHiddenExcavation || model.IsSolid(hint.Move.Target)) continue;
+            var distance = HintDistance(ray, hint);
+            if (distance >= nearestDistance) continue;
+            nearest = hint.Move;
+            nearestDistance = distance;
+        }
+        return nearest;
     }
 
     public (Int3 Cell, float Distance)? PickCell(Vector2 screen, bool[,,] solids, IReadOnlyList<ChessPiece> pieces)
@@ -99,25 +161,30 @@ public sealed class WorldRenderer : IDisposable
         UpdateCamera();
         var (origin, direction) = ScreenRay(screen);
         var occupied = pieces.Select(piece => piece.Position).ToHashSet();
+        return PickCell(new Ray(origin, direction), solids, occupied: occupied);
+    }
+
+    private (Int3 Cell, float Distance)? PickCell(Ray ray, bool[,,] solids, float limit = float.MaxValue, HashSet<Int3>? occupied = null)
+    {
         Int3? best = null;
-        var bestDistance = float.MaxValue;
+        var bestDistance = limit;
+        var bottom = LayerFocus ? FocusStart : 0;
+        var top = LayerFocus ? FocusStart + 2 : TerrariumModel.BoardHeight;
 
         for (var x = 0; x < TerrariumModel.BoardSide; x++)
         for (var y = 0; y < TerrariumModel.BoardSide; y++)
-        for (var z = 0; z < TerrariumModel.BoardHeight; z++)
         {
-            var cell = new Int3(x, y, z);
-            if (!RenderedSolid(solids, x, y, z) || occupied.Contains(cell)) continue;
-
-            foreach (var face in CellFaces(cell, solids))
+            var min = new Vector3(x - .5f, y - .5f, bottom);
+            var max = new Vector3(x + .5f, y + .5f, top);
+            if (ray.Intersects(new BoundingBox(min, max)) is not { } columnDistance || columnDistance >= bestDistance)
+                continue;
+            for (var z = bottom; z < top; z++)
             {
-                var denominator = Vector3.Dot(direction, face.Normal);
-                if (denominator >= -.00001f) continue;
-                var distance = Vector3.Dot(face.Center - origin, face.Normal) / denominator;
-                if (distance <= 0f || distance >= bestDistance) continue;
-                var offset = origin + direction * distance - face.Center;
-                if (MathF.Abs(Vector3.Dot(offset, face.U)) > .5f ||
-                    MathF.Abs(Vector3.Dot(offset, face.V)) > .5f) continue;
+                if (!solids[x, y, z]) continue;
+                var cell = new Int3(x, y, z);
+                if (occupied?.Contains(cell) == true) continue;
+                var box = new BoundingBox(min with { Z = z }, max with { Z = z + 1 });
+                if (ray.Intersects(box) is not { } distance || distance >= bestDistance) continue;
                 best = cell;
                 bestDistance = distance;
             }
@@ -129,13 +196,19 @@ public sealed class WorldRenderer : IDisposable
     {
         UpdateCamera();
         var (origin, direction) = ScreenRay(screen);
+        return PickPiece(origin, direction, pieces);
+    }
+
+    private static (ChessPiece Piece, float Distance)? PickPiece(Vector3 origin, Vector3 direction,
+        IReadOnlyList<ChessPiece> pieces)
+    {
         ChessPiece? best = null;
         var bestDistance = float.MaxValue;
         foreach (var piece in pieces)
         {
             var distance = piece.Kind == PieceKind.General
                 ? RayGeneralDistance(origin, direction, piece.Position)
-                : RayCylinderDistance(origin, direction, piece.Position, .22f, .9f);
+                : RayPieceDistance(origin, direction, piece);
             if (distance >= bestDistance) continue;
             best = piece;
             bestDistance = distance;
@@ -158,7 +231,17 @@ public sealed class WorldRenderer : IDisposable
         return new Ray(origin, direction).Intersects(bounds) ?? float.MaxValue;
     }
 
-    private static float RayCylinderDistance(Vector3 origin, Vector3 direction, Int3 position,
+    private static float RayPieceDistance(Vector3 origin, Vector3 direction, ChessPiece piece)
+    {
+        var position = new Vector3(piece.Position.X, piece.Position.Y, piece.Position.Z);
+        var pedestal = RayCylinderDistance(origin, direction, position, .34f, .18f);
+        var body = RayCylinderDistance(origin, direction, position + Vector3.UnitZ * .18f, .22f, .42f);
+        var crown = RayCylinderDistance(origin, direction, position + Vector3.UnitZ * .45f,
+            piece.Kind == PieceKind.Knight ? .36f : .24f, piece.Kind == PieceKind.Pawn ? .28f : .57f);
+        return MathF.Min(pedestal, MathF.Min(body, crown));
+    }
+
+    private static float RayCylinderDistance(Vector3 origin, Vector3 direction, Vector3 position,
         float radius, float height)
     {
         var best = float.MaxValue;
@@ -215,7 +298,7 @@ public sealed class WorldRenderer : IDisposable
         _projection = Matrix.CreatePerspectiveFieldOfView(fieldOfView, _worldViewport.AspectRatio, .1f, 80f);
     }
 
-    private void BuildTerrain(bool[,,] solids)
+    private void BuildTerrain(bool[,,] solids, Int3? highlightedCell)
     {
         if (!LayerFocus)
         {
@@ -224,7 +307,7 @@ public sealed class WorldRenderer : IDisposable
             for (var z = 0; z < TerrariumModel.BoardHeight; z++)
             {
                 if (!solids[x, y, z]) continue;
-                AddExposedCube(solids, x, y, z, 1f, false);
+                AddExposedCube(solids, x, y, z, highlightedCell == new Int3(x, y, z));
             }
             return;
         }
@@ -235,27 +318,27 @@ public sealed class WorldRenderer : IDisposable
         for (var z = FocusStart; z <= FocusStart + 1; z++)
         {
             if (!solids[x, y, z]) continue;
-            AddSliceCube(solids, x, y, z);
+            AddSliceCube(solids, x, y, z, highlightedCell == new Int3(x, y, z));
         }
     }
 
-    private void AddExposedCube(bool[,,] solids, int x, int y, int z, float opacity, bool transparent)
+    private void AddExposedCube(bool[,,] solids, int x, int y, int z, bool highlighted)
     {
-        var top = TerrainColor(x, y, z, 1f, opacity);
-        var sideA = TerrainColor(x, y, z, .68f, opacity);
-        var sideB = TerrainColor(x, y, z, .51f, opacity);
-        if (!Solid(solids, x, y, z + 1)) AddCellFace(x, y, z, Face.Top, top, transparent);
-        if (!Solid(solids, x, y, z - 1)) AddCellFace(x, y, z, Face.Bottom, sideB, transparent);
-        if (!Solid(solids, x + 1, y, z)) AddCellFace(x, y, z, Face.East, sideA, transparent);
-        if (!Solid(solids, x - 1, y, z)) AddCellFace(x, y, z, Face.West, sideB, transparent);
-        if (!Solid(solids, x, y + 1, z)) AddCellFace(x, y, z, Face.South, sideA, transparent);
-        if (!Solid(solids, x, y - 1, z)) AddCellFace(x, y, z, Face.North, sideB, transparent);
+        var top = highlighted ? ExcavationColor : TerrainColor(x, y, z, 1f, 1f);
+        var sideA = highlighted ? ShadeOpaque(ExcavationColor, .87f) : TerrainColor(x, y, z, .68f, 1f);
+        var sideB = highlighted ? ShadeOpaque(ExcavationColor, .75f) : TerrainColor(x, y, z, .51f, 1f);
+        if (!Solid(solids, x, y, z + 1)) AddCellFace(x, y, z, Face.Top, top, false);
+        if (!Solid(solids, x, y, z - 1)) AddCellFace(x, y, z, Face.Bottom, sideB, false);
+        if (!Solid(solids, x + 1, y, z)) AddCellFace(x, y, z, Face.East, sideA, false);
+        if (!Solid(solids, x - 1, y, z)) AddCellFace(x, y, z, Face.West, sideB, false);
+        if (!Solid(solids, x, y + 1, z)) AddCellFace(x, y, z, Face.South, sideA, false);
+        if (!Solid(solids, x, y - 1, z)) AddCellFace(x, y, z, Face.North, sideB, false);
     }
 
-    private void AddSliceCube(bool[,,] solids, int x, int y, int z)
+    private void AddSliceCube(bool[,,] solids, int x, int y, int z, bool highlighted)
     {
-        var top = TerrainColor(x, y, z, 1.18f, 1f);
-        var side = TerrainColor(x, y, z, .78f, 1f);
+        var top = highlighted ? ExcavationColor : TerrainColor(x, y, z, 1.18f, 1f);
+        var side = highlighted ? ShadeOpaque(ExcavationColor, .87f) : TerrainColor(x, y, z, .78f, 1f);
         if (!RenderedSolid(solids, x, y, z + 1)) AddCellFace(x, y, z, Face.Top, top, false);
         if (!RenderedSolid(solids, x, y, z - 1)) AddCellFace(x, y, z, Face.Bottom, side, false);
         if (!RenderedSolid(solids, x + 1, y, z)) AddCellFace(x, y, z, Face.East, side, false);
@@ -353,31 +436,95 @@ public sealed class WorldRenderer : IDisposable
         return (cellCenter + normal * .5f, u, v, normal);
     }
 
-    private void BuildMoveHints(TerrariumModel model, IReadOnlyList<MoveOption> moves)
+    private MoveHint[] BuildHintGeometry(TerrariumModel model, IReadOnlyList<MoveOption> moves) =>
+        moves.Select(move => DescribeMoveHint(model, move)).ToArray();
+
+    private MoveHint DescribeMoveHint(TerrariumModel model, MoveOption move)
     {
-        foreach (var move in moves)
+        var target = move.Target;
+        var center = new Vector3(target.X, target.Y, target.Z + .49f);
+        if (model.IsSolid(target))
         {
-            var target = move.Target;
-            var outcome = model.PredictOutcome(move);
+            var face = VisibleExcavationFace(target, model.Solids);
+            return face is { } exposed
+                ? new MoveHint(move, exposed.Center, exposed.U, exposed.V, exposed.Normal, false, false)
+                : new MoveHint(move, center, default, default, default, true, true);
+        }
+        if (move.IsTrue3D || model.Selected?.Kind == PieceKind.General)
+            return new MoveHint(move, center, default, default, default, true, false);
+
+        var plane = MoveHintGeometry(move.Plane, target);
+        return new MoveHint(move, plane.Center, plane.U, plane.V, plane.Normal, false, false);
+    }
+
+    private (Vector3 Center, Vector3 U, Vector3 V, Vector3 Normal)? VisibleExcavationFace(Int3 target, bool[,,] solids)
+    {
+        if (LayerFocus && !InFocusWindow(target.Z)) return null;
+        foreach (var face in CellFaces(target, solids).OrderByDescending(face => Vector3.Dot(_cameraPosition - face.Center, face.Normal)))
+        {
+            if (Vector3.Dot(_cameraPosition - face.Center, face.Normal) <= 0f) continue;
+            var surface = face.Center + face.Normal * .012f;
+            foreach (var sample in FaceSamples(surface, face.U, face.V))
+            {
+                var offset = sample - _cameraPosition;
+                var distance = offset.Length();
+                if (PickCell(new Ray(_cameraPosition, Vector3.Normalize(offset)), solids, distance) is null)
+                    return (sample, face.U, face.V, face.Normal);
+            }
+        }
+        return null;
+    }
+
+    private static IEnumerable<Vector3> FaceSamples(Vector3 center, Vector3 u, Vector3 v)
+    {
+        yield return center;
+        yield return center + (u + v) * .3f;
+        yield return center + (u - v) * .3f;
+        yield return center + (-u + v) * .3f;
+        yield return center - (u + v) * .3f;
+    }
+
+    private static float HintDistance(Ray ray, MoveHint hint)
+    {
+        const float halfSize = MoveHintSize * .5f;
+        if (hint.IsCube)
+        {
+            var halfExtent = new Vector3(halfSize);
+            return ray.Intersects(new BoundingBox(hint.Center - halfExtent, hint.Center + halfExtent)) ?? float.MaxValue;
+        }
+        var denominator = Vector3.Dot(ray.Direction, hint.Normal);
+        if (MathF.Abs(denominator) < .00001f) return float.MaxValue;
+        var distance = Vector3.Dot(hint.Center - ray.Position, hint.Normal) / denominator;
+        if (distance <= 0f) return float.MaxValue;
+        var offset = ray.Position + ray.Direction * distance - hint.Center;
+        return MathF.Abs(Vector3.Dot(offset, hint.U)) <= halfSize && MathF.Abs(Vector3.Dot(offset, hint.V)) <= halfSize
+            ? distance : float.MaxValue;
+    }
+
+    private void BuildMoveHints(TerrariumModel model, IReadOnlyList<MoveHint> hints, Int3? highlightedCell)
+    {
+        foreach (var hint in hints)
+        {
+            if (hint.Move.Target == highlightedCell) continue;
+            var outcome = model.PredictOutcome(hint.Move);
             var color = outcome switch
             {
-                MoveOutcome.Excavation or MoveOutcome.CraterSurvived => new Color(255, 185, 72, 210),
+                MoveOutcome.Excavation or MoveOutcome.CraterSurvived => ApplyOpacity(ExcavationColor, .82f),
                 MoveOutcome.Fatal => new Color(255, 76, 86, 215),
                 _ => new Color(72, 245, 209, 190)
             };
-            if (outcome != MoveOutcome.Excavation && (move.IsTrue3D || model.Selected?.Kind == PieceKind.General))
+            if (hint.IsCube)
             {
-                AddBox(new Vector3(target.X, target.Y, target.Z + .49f), new Vector3(.34f), color, true);
+                AddBox(hint.Center, new Vector3(MoveHintSize), color, true, hint.IsHiddenExcavation ? _overlay : null);
                 continue;
             }
-            var geometry = MoveHintGeometry(move.Plane, target, outcome == MoveOutcome.Excavation);
-            const float halfSize = .39f;
-            AddQuad(geometry.Center - geometry.U * halfSize - geometry.V * halfSize,
-                geometry.Center + geometry.U * halfSize - geometry.V * halfSize,
-                geometry.Center + geometry.U * halfSize + geometry.V * halfSize,
-                geometry.Center - geometry.U * halfSize + geometry.V * halfSize, color, true);
-            AddPlaneFrame(geometry.Center + geometry.Normal * .006f, geometry.U, geometry.V,
-                .78f, Color.Multiply(color, 1.3f), .025f);
+            const float halfSize = MoveHintSize * .5f;
+            AddQuad(hint.Center - hint.U * halfSize - hint.V * halfSize,
+                hint.Center + hint.U * halfSize - hint.V * halfSize,
+                hint.Center + hint.U * halfSize + hint.V * halfSize,
+                hint.Center - hint.U * halfSize + hint.V * halfSize, color, true);
+            AddPlaneFrame(hint.Center + hint.Normal * .006f, hint.U, hint.V,
+                MoveHintSize, Color.Multiply(color, 1.3f), .011f);
         }
     }
 
@@ -449,30 +596,26 @@ public sealed class WorldRenderer : IDisposable
     }
 
     private (Vector3 Center, Vector3 U, Vector3 V, Vector3 Normal) MoveHintGeometry(
-        MovementPlane plane, Int3 target, bool excavation)
+        MovementPlane plane, Int3 target)
     {
         // XY destinations sit on the landing surface. Vertical destinations
         // occupy the center of their cell and face the selected movement plane.
-        // Excavation hints are moved to the camera-facing cell face so the
-        // depth buffer does not hide them inside the terrain being excavated.
         if (plane == MovementPlane.XZ)
         {
             var normal = CameraFacingNormal(Vector3.UnitY, target.Y);
-            var offset = excavation ? .505f : .012f;
-            return (new Vector3(target.X, target.Y, target.Z + .49f) + normal * offset,
+            return (new Vector3(target.X, target.Y, target.Z + .49f) + normal * .012f,
                 Vector3.UnitX, Vector3.UnitZ, normal);
         }
         if (plane == MovementPlane.YZ)
         {
             var normal = CameraFacingNormal(Vector3.UnitX, target.X);
-            var offset = excavation ? .505f : .012f;
-            return (new Vector3(target.X, target.Y, target.Z + .49f) + normal * offset,
+            return (new Vector3(target.X, target.Y, target.Z + .49f) + normal * .012f,
                 Vector3.UnitY, Vector3.UnitZ, normal);
         }
 
         var above = _cameraPosition.Z >= target.Z + .5f;
         var normalZ = above ? Vector3.UnitZ : -Vector3.UnitZ;
-        var z = excavation ? (above ? target.Z + 1.025f : target.Z - .025f) : target.Z + (above ? .025f : -.025f);
+        var z = target.Z + (above ? .025f : -.025f);
         return (new Vector3(target.X, target.Y, z), Vector3.UnitX, above ? Vector3.UnitY : -Vector3.UnitY, normalZ);
     }
 
@@ -482,14 +625,14 @@ public sealed class WorldRenderer : IDisposable
         return cameraCoordinate >= coordinate ? axis : -axis;
     }
 
-    private void BuildPiece(RenderPiece rendered, bool selected)
+    private void BuildPiece(RenderPiece rendered, bool selected, bool captured)
     {
         var p = rendered.Piece;
         var opacity = rendered.Opacity;
         var transparent = opacity < .98f;
-        var body = ApplyOpacity(p.Side == Side.White ? new Color(235, 225, 199) : new Color(35, 41, 55), opacity);
-        var trim = ApplyOpacity(p.Side == Side.White ? new Color(73, 218, 200) : new Color(231, 83, 109), opacity);
-        var dark = ApplyOpacity(p.Side == Side.White ? new Color(154, 158, 146) : new Color(12, 16, 24), opacity);
+        var body = ApplyOpacity(captured ? CaptureColor : p.Side == Side.White ? new Color(235, 225, 199) : new Color(35, 41, 55), opacity);
+        var trim = ApplyOpacity(captured ? ShadeOpaque(CaptureColor, .88f) : p.Side == Side.White ? new Color(73, 218, 200) : new Color(231, 83, 109), opacity);
+        var dark = ApplyOpacity(captured ? ShadeOpaque(CaptureColor, .7f) : p.Side == Side.White ? new Color(154, 158, 146) : new Color(12, 16, 24), opacity);
         var at = rendered.Position;
 
         if (selected)
@@ -500,7 +643,13 @@ public sealed class WorldRenderer : IDisposable
 
         if (p.Kind == PieceKind.General)
         {
-            BuildGeneral(rendered, body, trim, transparent);
+            BuildGeneral(rendered, body, trim, transparent, captured);
+            return;
+        }
+
+        if (_pieceModels.TryGet(p.Side, p.Kind, out var model))
+        {
+            BuildImportedPiece(rendered, model, transparent, captured);
             return;
         }
 
@@ -555,14 +704,41 @@ public sealed class WorldRenderer : IDisposable
         }
     }
 
-    private void BuildGeneral(RenderPiece rendered, Color body, Color sideTint, bool transparent)
+    private void BuildImportedPiece(RenderPiece rendered, PieceMesh model, bool transparent, bool captured)
+    {
+        var piece = rendered.Piece;
+        var materialStrength = captured ? 1f : .70f + .30f *
+            (model.MaterialColor.X + model.MaterialColor.Y + model.MaterialColor.Z) / 3f;
+        var baseColor = captured ? CaptureColor : piece.Side == Side.White
+            ? new Color(235, 225, 199)
+            : new Color(70, 77, 96);
+        var lightDirection = Vector3.Normalize(new Vector3(-.35f, -.55f, .95f));
+        var center = rendered.Position + Vector3.UnitZ * .5f;
+
+        Vector3 ToArena(Vector3 point) => piece.Side == Side.White
+            ? center + new Vector3(point.X, -point.Z, point.Y)
+            : center + new Vector3(-point.X, point.Z, point.Y);
+
+        foreach (var triangle in model.Triangles)
+        {
+            var a = ToArena(triangle.A);
+            var b = ToArena(triangle.B);
+            var c = ToArena(triangle.C);
+            var normal = Vector3.Normalize(Vector3.Cross(b - a, c - a));
+            var light = .58f + .42f * MathF.Max(0f, Vector3.Dot(normal, lightDirection));
+            var color = ApplyOpacity(Color.Multiply(baseColor, materialStrength * light), rendered.Opacity);
+            AddTriangle(a, b, c, color, transparent);
+        }
+    }
+
+    private void BuildGeneral(RenderPiece rendered, Color body, Color sideTint, bool transparent, bool captured)
     {
         var piece = rendered.Piece;
         var center = rendered.Position + Vector3.UnitZ * .5f;
-        var frame = ApplyOpacity(piece.Side == Side.White ? new Color(74, 133, 138) : new Color(146, 78, 96),
+        var frame = ApplyOpacity(captured ? ShadeOpaque(CaptureColor, .7f) : piece.Side == Side.White ? new Color(74, 133, 138) : new Color(146, 78, 96),
             rendered.Opacity);
-        var marker = piece.Promoted ? ApplyOpacity(new Color(255, 204, 104), rendered.Opacity) : sideTint;
-        var fill = piece.Side == Side.White ? body : ApplyOpacity(new Color(60, 70, 87), rendered.Opacity);
+        var marker = piece.Promoted && !captured ? ApplyOpacity(new Color(255, 204, 104), rendered.Opacity) : sideTint;
+        var fill = captured || piece.Side == Side.White ? body : ApplyOpacity(new Color(60, 70, 87), rendered.Opacity);
         AddBox(center, new Vector3(.61f), fill, transparent);
         const float railLength = GeneralHalfSize * 2 + GeneralRailWidth;
         for (var first = -1; first <= 1; first += 2)
@@ -672,15 +848,15 @@ public sealed class WorldRenderer : IDisposable
         }
     }
 
-    private void AddBox(Vector3 center, Vector3 size, Color color, bool transparent)
+    private void AddBox(Vector3 center, Vector3 size, Color color, bool transparent, List<Triangle>? layer = null)
     {
         var min = center - size / 2f; var max = center + size / 2f;
-        AddQuad(new(min.X, min.Y, max.Z), new(max.X, min.Y, max.Z), new(max.X, max.Y, max.Z), new(min.X, max.Y, max.Z), color, transparent);
-        AddQuad(new(min.X, max.Y, min.Z), new(max.X, max.Y, min.Z), new(max.X, min.Y, min.Z), new(min.X, min.Y, min.Z), Color.Multiply(color, .48f), transparent);
-        AddQuad(new(max.X, min.Y, min.Z), new(max.X, max.Y, min.Z), new(max.X, max.Y, max.Z), new(max.X, min.Y, max.Z), Color.Multiply(color, .72f), transparent);
-        AddQuad(new(min.X, max.Y, min.Z), new(min.X, min.Y, min.Z), new(min.X, min.Y, max.Z), new(min.X, max.Y, max.Z), Color.Multiply(color, .58f), transparent);
-        AddQuad(new(min.X, min.Y, min.Z), new(max.X, min.Y, min.Z), new(max.X, min.Y, max.Z), new(min.X, min.Y, max.Z), Color.Multiply(color, .57f), transparent);
-        AddQuad(new(max.X, max.Y, min.Z), new(min.X, max.Y, min.Z), new(min.X, max.Y, max.Z), new(max.X, max.Y, max.Z), Color.Multiply(color, .68f), transparent);
+        AddQuad(new(min.X, min.Y, max.Z), new(max.X, min.Y, max.Z), new(max.X, max.Y, max.Z), new(min.X, max.Y, max.Z), color, transparent, layer);
+        AddQuad(new(min.X, max.Y, min.Z), new(max.X, max.Y, min.Z), new(max.X, min.Y, min.Z), new(min.X, min.Y, min.Z), Color.Multiply(color, .48f), transparent, layer);
+        AddQuad(new(max.X, min.Y, min.Z), new(max.X, max.Y, min.Z), new(max.X, max.Y, max.Z), new(max.X, min.Y, max.Z), Color.Multiply(color, .72f), transparent, layer);
+        AddQuad(new(min.X, max.Y, min.Z), new(min.X, min.Y, min.Z), new(min.X, min.Y, max.Z), new(min.X, max.Y, max.Z), Color.Multiply(color, .58f), transparent, layer);
+        AddQuad(new(min.X, min.Y, min.Z), new(max.X, min.Y, min.Z), new(max.X, min.Y, max.Z), new(min.X, min.Y, max.Z), Color.Multiply(color, .57f), transparent, layer);
+        AddQuad(new(max.X, max.Y, min.Z), new(min.X, max.Y, min.Z), new(min.X, max.Y, max.Z), new(max.X, max.Y, max.Z), Color.Multiply(color, .68f), transparent, layer);
     }
 
     private void AddDisc(Vector3 center, float radius, int segments, Color color, bool transparent)
@@ -724,16 +900,18 @@ public sealed class WorldRenderer : IDisposable
             center + u * half + v * half, center + u * (half - width) + v * half, color, true);
     }
 
-    private void AddQuad(Vector3 a, Vector3 b, Vector3 c, Vector3 d, Color color, bool transparent)
+    private void AddQuad(Vector3 a, Vector3 b, Vector3 c, Vector3 d, Color color, bool transparent, List<Triangle>? layer = null)
     {
-        AddTriangle(a, b, c, color, transparent); AddTriangle(a, c, d, color, transparent);
+        AddTriangle(a, b, c, color, transparent, layer); AddTriangle(a, c, d, color, transparent, layer);
     }
 
-    private void AddTriangle(Vector3 a, Vector3 b, Vector3 c, Color color, bool transparent)
+    private void AddTriangle(Vector3 a, Vector3 b, Vector3 c, Color color, bool transparent, List<Triangle>? layer = null)
     {
         var triangle = new Triangle(new(a, color), new(b, color), new(c, color), (a + b + c) / 3f);
-        (transparent ? _transparent : _opaque).Add(triangle);
+        (layer ?? (transparent ? _transparent : _opaque)).Add(triangle);
     }
+
+    private static Color ShadeOpaque(Color color, float shade) => Color.Multiply(color, shade) with { A = color.A };
 
     private void Flush(List<Triangle> triangles, BlendState blend, DepthStencilState depth, bool sort)
     {

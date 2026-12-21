@@ -423,12 +423,28 @@ export class TerrariumModel {
   addSliding(piece,result,directions){const carriedIds=this.upwardCarriedIds(piece);for(const direction of directions){for(let distance=1;distance<BOARD_HEIGHT;distance++){const target=add(piece.position,mul(direction,distance));if(!TerrariumModel.isInside(target))break;if(this.isSolid(target)){if(this.canExcavate(piece,target))result.push(target);break;}const occupant=this.pieceAt(target);if(!occupant||carriedIds.has(occupant.id)){result.push(target);continue;}if(occupant.side!==piece.side)result.push(target);break;}}}
   addStepping(piece,result,offsets){const carriedIds=this.upwardCarriedIds(piece);for(const offset of offsets){const target=add(piece.position,offset);if(!TerrariumModel.isInside(target))continue;if(this.isSolid(target)){if(this.canExcavate(piece,target))result.push(target);continue;}const occupant=this.pieceAt(target);if(!occupant||carriedIds.has(occupant.id)||occupant.side!==piece.side)result.push(target);}}
 
+  moveOccupant(piece, target, detaches) {
+    const occupant = this.pieceAt(target);
+    if (occupant && (detaches || !this.upwardCarriedIds(piece).has(occupant.id))) return occupant;
+    if (piece.kind === Kind.PAWN && eq(this.enPassantTarget, target) && this.enPassantPawnId != null)
+      return this.pieces.find(pawn => pawn.id === this.enPassantPawnId) ?? null;
+    return null;
+  }
+
+  capturablePiece({ target }, requestedSplit = false) {
+    const piece = this.selected;
+    if (!piece || this.isSolid(target)) return null;
+    const occupant = this.moveOccupant(piece, target, this.splitsGeneralOnMove(piece, target, requestedSplit));
+    return occupant && occupant.side !== piece.side ? occupant : null;
+  }
+
   tryMove(target, requestedSplit = false) {
     this.lastFalls=[];this.lastTerrainChanges=[];this.lastPieceRemovals=[]; let piece=this.selected;
     if(!piece||this.pendingPromotionPieceId!=null||!this.legalMoves(piece,true,requestedSplit).some(p=>eq(p,target))){this.message="That cell is not reachable.";return false;}
     const split = this.splitsGeneralOnMove(piece, target, requestedSplit);
     this.pushHistory(); const from={...piece.position},events=[],excavating=this.isSolid(target);let destination={...target};
-    const previousPawn=this.enPassantPawnId,previousTarget=this.enPassantTarget;this.enPassantPawnId=null;this.enPassantTarget=null;
+    const captured = excavating ? null : this.moveOccupant(piece, target, split);
+    const previousTarget=this.enPassantTarget;this.enPassantPawnId=null;this.enPassantTarget=null;
     if (split) piece = this.detachGeneral(piece, target);
     const releases=piece.kind===Kind.PAWN&&this.plane!==Plane.XY&&target.x===from.x&&target.y===from.y&&target.z>from.z&&!excavating;
     const castling=piece.kind===Kind.KING&&this.plane===Plane.XY&&target.y===from.y&&target.z===from.z&&Math.abs(target.x-from.x)===2;
@@ -446,10 +462,6 @@ export class TerrariumModel {
         return this.finishMove();
       }
     } else {
-      let captured = this.pieceAt(target);
-      if (captured && !split && this.upwardCarriedIds(piece).has(captured.id)) captured = null;
-      if (!captured && piece.kind === Kind.PAWN && eq(previousTarget, target) && previousPawn != null)
-        captured = this.pieces.find(p => p.id === previousPawn);
       if (canMergeGenerals(piece, captured)) {
         this.mergeGenerals(piece, captured);
         events.push(`${piece.side} Generals merged.`);

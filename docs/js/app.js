@@ -1,8 +1,9 @@
-import { TerrariumModel, Side, Kind, Plane, TRUE_3D, GeneralComponent, BOARD_HEIGHT, canSplitGeneral, prepareBotTurn } from "./engine.js?v=taller-arena";
-import { WorldRenderer } from "./webgl-renderer.js?v=move-playback";
+import { TerrariumModel, Side, Kind, Plane, TRUE_3D, GeneralComponent, BOARD_HEIGHT, canSplitGeneral, prepareBotTurn } from "./engine.js?v=move-hover";
+import { WorldRenderer } from "./webgl-renderer.js?v=piece-models-1";
 import { PeerSession } from "./p2p.js";
 
 const model=new TerrariumModel(),canvas=document.querySelector("#board"),renderer=new WorldRenderer(canvas);
+await renderer.loadPieceModels();
 const ui={turn:document.querySelector("#turn-label"),message:document.querySelector("#message"),selected:document.querySelector("#selected-piece"),mode:document.querySelector("#mode-select"),role:document.querySelector("#role-note"),mine:document.querySelector("#minesweeper-toggle"),botMarksRow:document.querySelector("#bot-marks-toggle-row"),botMarks:document.querySelector("#bot-marks-toggle"),scout:document.querySelector("#scout-controls"),scoutPattern:document.querySelector("#scout-pattern"),scoutButton:document.querySelector("#scout-button"),layer:document.querySelector("#layer-toggle"),depth:document.querySelector("#depth-slider"),depthOut:document.querySelector("#depth-output"),camera:document.querySelector("#camera-readout"),help:document.querySelector("#help-dialog"),promotion:document.querySelector("#promotion-dialog"),thinking:document.querySelector("#thinking"),deselect:document.querySelector(".deselect-note"),networkTools:document.querySelector("#network-tools"),networkSummary:document.querySelector("#network-summary"),networkLeave:document.querySelector("#network-leave-button"),multiplayer:document.querySelector("#multiplayer-dialog"),multiplayerStatus:document.querySelector("#multiplayer-status"),multiplayerClose:document.querySelector("#multiplayer-close"),peerStart:document.querySelector("#peer-start"),hostStage:document.querySelector("#host-connection"),joinStage:document.querySelector("#join-connection"),hostButton:document.querySelector("#host-game-button"),joinButton:document.querySelector("#join-game-button"),inviteCode:document.querySelector("#peer-invite-code"),responseInput:document.querySelector("#peer-response-input"),hostInput:document.querySelector("#peer-host-input"),responseCode:document.querySelector("#peer-response-code"),copyInvite:document.querySelector("#copy-invite-button"),copyResponse:document.querySelector("#copy-response-button"),acceptResponse:document.querySelector("#accept-response-button"),createResponse:document.querySelector("#create-response-button"),multiplayerReturn:document.querySelector("#multiplayer-return-button"),undo:document.querySelector("#undo-button"),restart:document.querySelector("#restart-button")};
 const controlsButton = document.querySelector("#controls-button");
 const controlsPopover = document.querySelector("#controls-popover");
@@ -15,6 +16,7 @@ const historyPosition = document.querySelector("#history-position");
 let historyCursor = null;
 let heldHistoryKey = null;
 let botWorker=null,botTimer=null,positionVersion=0,dirty=true,lastTime=performance.now(),pointerStart=null,pointerLast=null,dragging=false;
+let hoverPoint = null, hoverChanged = false, displayedHover = null, displayedMoves = [];
 let deferredBotResult = null;
 const MatchMode=Object.freeze({PVP:"pvp",PVBOT:"pvbot",BOTVBOT:"botvbot",P2P:"p2p"});
 const P2P_PROTOCOL = 5;
@@ -77,7 +79,7 @@ function setControlsOpen(isOpen, focus = true) {
 
 function startBotWorker(){
   deferredBotResult = null;
-  botWorker?.terminate();botWorker=new Worker(new URL("./bot-worker.js?v=taller-arena",import.meta.url),{type:"module"});
+  botWorker?.terminate();botWorker=new Worker(new URL("./bot-worker.js?v=move-hover",import.meta.url),{type:"module"});
   botWorker.addEventListener("message",event=>applyBotResult(event.data));
   botWorker.addEventListener("error",()=>{if(isBotTurn()){model.message=`${sideName(model.turn)} bot search failed. Undo or restart to continue.`;ui.thinking.hidden=true;syncUI()}});
 }
@@ -211,14 +213,27 @@ function syncUI(){
 function draw(){
   const snapshot = viewingHistory() ? model.history[historyCursor] : null;
   if (snapshot) {
-    const pieces = snapshot.pieces.map(piece=>({piece,position:piece.position,opacity:1}));
-    renderer.render(snapshot,snapshot.solids,pieces,[],snapshot.mines,snapshot.revealedClues,false);
+    if (dirty) {
+      const pieces = snapshot.pieces.map(piece=>({piece,position:piece.position,opacity:1}));
+      renderer.render(snapshot,snapshot.solids,pieces,[],snapshot.mines,snapshot.revealedClues,false);
+    }
+    displayedHover = null;
+    displayedMoves = [];
   } else {
-    renderer.render(model,preImpactSolids??model.solids,renderPieces(),transitionActive()?[]:selectedMoves(),preImpactMines??model.mines,preImpactClues??model.revealedClues,ui.botMarks.checked);
+    const moves = dirty ? (!transitionActive() && isHumanTurn() ? selectedMoves() : []) : displayedMoves;
+    const hover = hoverPoint && !dragging && moves.length ? renderer.pickSpecialMove(hoverPoint,model,moves,splitMode()) : null;
+    if (dirty || !sameMoveHover(displayedHover, hover)) {
+      renderer.render(model,preImpactSolids??model.solids,renderPieces(),moves,preImpactMines??model.mines,preImpactClues??model.revealedClues,ui.botMarks.checked,hover);
+    }
+    displayedHover = hover;
+    displayedMoves = moves;
   }
-  dirty=false;
+  dirty=false;hoverChanged=false;
 }
-function frame(now){const dt=Math.min(.05,(now-lastTime)/1000);lastTime=now;updateHistoryKey(now);updateTransition(dt);if(dirty)draw();requestAnimationFrame(frame)}
+function sameMoveHover(a,b) {
+  return a===b || !!(a&&b&&a.pieceId===b.pieceId&&a.hidden===b.hidden&&same(a.move.target,b.move.target));
+}
+function frame(now){const dt=Math.min(.05,(now-lastTime)/1000);lastTime=now;updateHistoryKey(now);updateTransition(dt);if(dirty||hoverChanged)draw();requestAnimationFrame(frame)}
 requestAnimationFrame(frame);new ResizeObserver(()=>{dirty=true}).observe(canvas);
 
 function cyclePiece(backward=false){if(!isHumanTurn()||transitionActive())return;const pieces=model.pieces.filter(p=>p.side===model.turn).sort((a,b)=>a.id-b.id);if(!pieces.length)return;let i=pieces.findIndex(p=>p.id===model.selectedId);i=(i+(backward?-1:1)+pieces.length)%pieces.length;model.select(pieces[i].id);syncUI()}
@@ -317,9 +332,11 @@ function executeMove({target, plane}){
 }
 function hitAt(point){
   if(!isHumanTurn()||model.winner||model.pendingPromotionPieceId!=null||transitionActive())return;
-  const generalSelected = model.selected?.kind === Kind.GENERAL;
-  const moveRadius = generalSelected ? Math.max(12, 18*renderer.width/1050) : Math.max(18,32*renderer.width/1050);
-  const moveHits = selectedMoves().map(move => {
+  const moves = selectedMoves();
+  const special = moves.length && renderer.pickSpecialMove(point,model,moves,splitMode());
+  if (special) { executeMove(special.move); return; }
+  const moveRadius = Math.max(10,18*renderer.width/1050);
+  const moveHits = moves.map(move => {
     const screen = renderer.project(renderer.targetPoint(model,move));
     return {move, depth:screen.depth, distance:Math.hypot(point.x-screen.x,point.y-screen.y)};
   }).filter(hit => hit.distance <= moveRadius).sort((a,b) => a.distance-b.distance || a.depth-b.depth);
@@ -330,9 +347,19 @@ function hitAt(point){
 function cellAt(point){return renderer.pickCell(point,model.solids,model.pieces)}
 function toggleCellAt(hit,mineFlag){return !!(model.minesweeperEnabled&&hit)&&model.toggleCellMark(hit.cell,mineFlag)}
 function point(e){const r=canvas.getBoundingClientRect();return{x:e.clientX-r.left,y:e.clientY-r.top}}
+function rememberHover(event, location = point(event)) {
+  const inside = location.x >= 0 && location.y >= 0 && location.x < canvas.clientWidth && location.y < canvas.clientHeight;
+  hoverPoint = event.pointerType !== "touch" && inside ? location : null;
+  hoverChanged = true;
+}
+function clearHover() {
+  hoverPoint = null;
+  hoverChanged = true;
+}
 canvas.addEventListener("pointerdown",e=>{if(e.button===1){e.preventDefault();toggleLayer();return}if(e.button!==0)return;canvas.setPointerCapture(e.pointerId);pointerStart=pointerLast=point(e);dragging=false});
-canvas.addEventListener("pointermove",e=>{if(!pointerStart)return;const here=point(e);if(Math.hypot(here.x-pointerStart.x,here.y-pointerStart.y)>5)dragging=true;if(dragging){renderer.yaw-=(here.x-pointerLast.x)*.009;renderer.elevation=Math.max(-90,Math.min(90,renderer.elevation+(here.y-pointerLast.y)*.18));renderer.updateCamera();syncUI()}pointerLast=here});
-canvas.addEventListener("pointerup",e=>{if(pointerStart&&!dragging)hitAt(point(e));pointerStart=pointerLast=null;dragging=false});canvas.addEventListener("pointercancel",()=>{pointerStart=pointerLast=null;dragging=false});canvas.addEventListener("contextmenu",e=>{e.preventDefault();if(!viewingHistory()&&!transitionActive()){const here=point(e),pieceHit=renderer.pickPiece(here,model.pieces),cellHit=cellAt(here);if(pieceHit&&(!cellHit||pieceHit.distance<cellHit.distance)||!toggleCellAt(cellHit,true))model.clearSelection();syncUI()}});
+canvas.addEventListener("pointermove",e=>{const here=point(e);rememberHover(e,here);if(!pointerStart)return;if(Math.hypot(here.x-pointerStart.x,here.y-pointerStart.y)>5)dragging=true;if(dragging){renderer.yaw-=(here.x-pointerLast.x)*.009;renderer.elevation=Math.max(-90,Math.min(90,renderer.elevation+(here.y-pointerLast.y)*.18));renderer.updateCamera();syncUI()}pointerLast=here});
+canvas.addEventListener("pointerup",e=>{const here=point(e);if(pointerStart&&!dragging)hitAt(here);pointerStart=pointerLast=null;dragging=false;rememberHover(e,here)});canvas.addEventListener("pointercancel",()=>{pointerStart=pointerLast=null;dragging=false;clearHover()});canvas.addEventListener("contextmenu",e=>{e.preventDefault();if(!viewingHistory()&&!transitionActive()){const here=point(e),pieceHit=renderer.pickPiece(here,model.pieces),cellHit=cellAt(here);if(pieceHit&&(!cellHit||pieceHit.distance<cellHit.distance)||!toggleCellAt(cellHit,true))model.clearSelection();syncUI()}});
+canvas.addEventListener("pointerleave",clearHover);
 canvas.addEventListener("wheel",e=>{e.preventDefault();if(renderer.layerFocus){renderer.focusLayer=Math.max(0,Math.min(maxFocusLayer,renderer.focusLayer-Math.sign(e.deltaY)));ui.depth.value=renderer.focusLayer;ui.depthOut.value=layerLabel();ui.layer.querySelector("b").textContent=`MB  LAYER FOCUS: ${layerLabel()}`;dirty=true;return}renderer.zoom=Math.max(.55,Math.min(2.5,renderer.zoom*Math.exp(-e.deltaY*.0015)));renderer.updateCamera();syncUI()},{passive:false});
 
 function toggleLayer(){renderer.layerFocus=!renderer.layerFocus;renderer.focusLayer=Math.max(0,Math.min(maxFocusLayer,renderer.focusLayer));ui.layer.setAttribute("aria-pressed",String(renderer.layerFocus));ui.layer.querySelector("b").textContent=`MB  LAYER FOCUS: ${renderer.layerFocus?layerLabel():"OFF"}`;ui.depth.disabled=!renderer.layerFocus;ui.depth.value=renderer.focusLayer;ui.depthOut.value=layerLabel();dirty=true}
@@ -382,7 +409,7 @@ function setSplitModifier(held) {
   if (splitAvailable()) syncUI();
 }
 window.addEventListener("keyup",e=>{if(e.key==="Shift")setSplitModifier(false);if(heldHistoryKey?.key===e.key)heldHistoryKey=null;releaseMoveFilter(e.code)});
-window.addEventListener("blur",()=>{heldHistoryKey=null;setSplitModifier(false);heldMoveFilters.clear();syncMoveFilters()});
+window.addEventListener("blur",()=>{heldHistoryKey=null;clearHover();setSplitModifier(false);heldMoveFilters.clear();syncMoveFilters()});
 window.addEventListener("keydown",e=>{
   if(ui.help.open){if(["h","Escape"].includes(e.key))ui.help.close();return}if(ui.multiplayer.open)return;
   const key=e.key.toLowerCase();

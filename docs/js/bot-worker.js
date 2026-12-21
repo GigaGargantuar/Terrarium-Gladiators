@@ -1,4 +1,4 @@
-import { TerrariumModel, BOARD_VOLUME, chooseBotMove } from "./engine.js?v=taller-arena";
+import { TerrariumModel, BOARD_VOLUME, chooseBotMove } from "./engine.js?v=move-hover";
 
 self.addEventListener("message", event => {
   const { version, state } = event.data;
