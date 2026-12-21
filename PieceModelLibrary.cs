@@ -10,7 +10,7 @@ namespace TerrariumGladiators;
 
 internal readonly record struct PieceTriangle(Vector3 A, Vector3 B, Vector3 C);
 
-internal sealed record PieceMesh(PieceTriangle[] Triangles, Vector3 MaterialColor);
+internal sealed record PieceMesh(PieceTriangle[] Triangles, Vector3 MaterialColor, float MinimumY);
 
 internal sealed class PieceModelLibrary
 {
@@ -66,6 +66,7 @@ internal sealed class PieceModelLibrary
         var nodes = root.GetProperty("nodes");
         var triangles = new List<PieceTriangle>();
         Vector3 materialColor = Vector3.One;
+        var minimumY = float.PositiveInfinity;
 
         void VisitNode(int nodeIndex, Matrix parent)
         {
@@ -100,6 +101,7 @@ internal sealed class PieceModelLibrary
                         var a = Vector3.Transform(positions[indices[index]], world);
                         var b = Vector3.Transform(positions[indices[index + 1]], world);
                         var c = Vector3.Transform(positions[indices[index + 2]], world);
+                        minimumY = MathF.Min(minimumY, MathF.Min(a.Y, MathF.Min(b.Y, c.Y)));
                         triangles.Add(new PieceTriangle(a, b, c));
                     }
                 }
@@ -115,7 +117,7 @@ internal sealed class PieceModelLibrary
         var scene = scenes[sceneIndex];
         foreach (var node in scene.GetProperty("nodes").EnumerateArray()) VisitNode(node.GetInt32(), Matrix.Identity);
         if (triangles.Count == 0) throw new InvalidDataException($"The piece model '{path}' contains no triangle geometry.");
-        return new PieceMesh(triangles.ToArray(), materialColor);
+        return new PieceMesh(triangles.ToArray(), materialColor, minimumY);
     }
 
     private static Matrix ReadNodeTransform(JsonElement node)

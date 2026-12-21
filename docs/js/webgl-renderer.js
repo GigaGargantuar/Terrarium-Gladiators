@@ -55,13 +55,14 @@ function parsePieceGlb(buffer){
   const binaryHeader=jsonStart+jsonLength,binaryLength=view.getUint32(binaryHeader,true),binary=bytes.subarray(binaryHeader+8,binaryHeader+8+binaryLength);
   const triangles=[];
   let materialColor=[1,1,1];
+  let minimumY=Infinity;
   const visit=(nodeIndex,chain)=>{
     const node=gltf.nodes[nodeIndex],next=[...chain,node];
     if(node.mesh!=null)for(const primitive of gltf.meshes[node.mesh].primitives){
       const positions=glbAccessor(gltf,binary,primitive.attributes.POSITION),indices=primitive.indices==null?positions.map((_,i)=>i):glbAccessor(gltf,binary,primitive.indices);
       if(primitive.material!=null){const factor=gltf.materials?.[primitive.material]?.pbrMetallicRoughness?.baseColorFactor;if(factor)materialColor=factor.slice(0,3)}
       if(indices.length%3)throw new Error("Piece GLB contains a non-triangle primitive.");
-      for(let i=0;i<indices.length;i+=3){const points=[positions[indices[i]],positions[indices[i+1]],positions[indices[i+2]]].map(point=>{let transformed=point;for(let n=next.length-1;n>=0;n--)transformed=transformGlbPoint(transformed,next[n]);return transformed});triangles.push(points)}
+      for(let i=0;i<indices.length;i+=3){const points=[positions[indices[i]],positions[indices[i+1]],positions[indices[i+2]]].map(point=>{let transformed=point;for(let n=next.length-1;n>=0;n--)transformed=transformGlbPoint(transformed,next[n]);return transformed});minimumY=Math.min(minimumY,...points.map(point=>point.y));triangles.push(points)}
     }
     for(const child of node.children??[])visit(child,next);
   };
@@ -69,7 +70,7 @@ function parsePieceGlb(buffer){
   if(!scene)throw new Error("Piece GLB has no active scene.");
   for(const node of scene.nodes)visit(node,[]);
   if(!triangles.length)throw new Error("Piece GLB contains no triangle geometry.");
-  return {triangles,materialColor};
+  return {triangles,materialColor,minimumY};
 }
 
 function rayBoxSpan(origin,direction,min,max) {
@@ -448,10 +449,10 @@ export class WorldRenderer {
     else if(p.kind===Kind.KING){mesh.sphere(crown,.18,12,8,body,transparent);mesh.box(add(crown,vec(0,0,.28)),vec(.07,.07,.33),trim,transparent);mesh.box(add(crown,vec(0,0,.34)),vec(.28,.07,.07),trim,transparent)}
   }
   buildImportedPiece(mesh,rendered,model,transparent,captured){
-    const p=rendered.piece,center=add(rendered.position,vec(0,0,.5)),lightDirection=norm(vec(-.35,-.55,.95));
+    const p=rendered.piece,anchor=rendered.position,lightDirection=norm(vec(-.35,-.55,.95));
     const materialStrength=captured?1:.70+.30*(model.materialColor[0]+model.materialColor[1]+model.materialColor[2])/3;
     const base=captured?captureColor:p.side===Side.WHITE?color(235,225,199):color(70,77,96);
-    const toArena=point=>p.side===Side.WHITE?add(center,vec(point.x,-point.z,point.y)):add(center,vec(-point.x,point.z,point.y));
+    const toArena=point=>p.side===Side.WHITE?vec(anchor.x+point.x,anchor.y-point.z,anchor.z+point.y-model.minimumY):vec(anchor.x-point.x,anchor.y+point.z,anchor.z+point.y-model.minimumY);
     for(const [modelA,modelB,modelC] of model.triangles){
       const a=toArena(modelA),b=toArena(modelB),c=toArena(modelC),normal=norm(cross(sub(b,a),sub(c,a)));
       const light=.58+.42*Math.max(0,dot(normal,lightDirection));

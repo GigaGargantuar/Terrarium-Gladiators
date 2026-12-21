@@ -60,7 +60,8 @@ dotnet run
 The standard Pawn, Knight, Bishop, Rook, Queen, and King use the supplied white
 and black GLB models in [`Content/Pieces/`](Content/Pieces/). The desktop build
 copies these assets beside the executable, and the browser edition loads the same
-files from the repository.
+files from the repository. Each model is grounded using its lowest transformed
+vertex, so its source origin does not affect how it sits on the board.
 
 Click a piece to show all legal moves, then click a highlighted destination.
 Open **Controls** for play modes, board settings, move details, and rules.

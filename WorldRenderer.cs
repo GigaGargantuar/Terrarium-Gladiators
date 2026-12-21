@@ -713,11 +713,11 @@ public sealed class WorldRenderer : IDisposable
             ? new Color(235, 225, 199)
             : new Color(70, 77, 96);
         var lightDirection = Vector3.Normalize(new Vector3(-.35f, -.55f, .95f));
-        var center = rendered.Position + Vector3.UnitZ * .5f;
+        var anchor = rendered.Position;
 
         Vector3 ToArena(Vector3 point) => piece.Side == Side.White
-            ? center + new Vector3(point.X, -point.Z, point.Y)
-            : center + new Vector3(-point.X, point.Z, point.Y);
+            ? new Vector3(anchor.X + point.X, anchor.Y - point.Z, anchor.Z + point.Y - model.MinimumY)
+            : new Vector3(anchor.X - point.X, anchor.Y + point.Z, anchor.Z + point.Y - model.MinimumY);
 
         foreach (var triangle in model.Triangles)
         {
