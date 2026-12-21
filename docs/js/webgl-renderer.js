@@ -107,8 +107,11 @@ export class WorldRenderer {
     this.aspect=this.width/this.height;this.tanHalfFov=8.8/(distance*Math.max(.55,Math.min(2.5,this.zoom)));
   }
   project(p){const d=sub(p,this.camera),depth=dot(d,this.forward),x=dot(d,this.right)/(depth*this.tanHalfFov*this.aspect),y=dot(d,this.up)/(depth*this.tanHalfFov);return{x:(x*.5+.5)*this.width,y:(.5-y*.5)*this.height,depth}}
-  isTrue3DDestination(model,target){const piece=model.selected;if(!piece)return false;return piece.kind===Kind.GENERAL||target.x!==piece.position.x&&target.y!==piece.position.y&&target.z!==piece.position.z}
-  targetPoint(model,target){const excavation=model.isExcavationTarget(target);return this.isTrue3DDestination(model,target)&&!excavation?vec(target.x,target.y,target.z+.49):this.moveGeometry(model,target,excavation).center}
+  targetPoint(model,{target,plane,true3D}){
+    const excavation=model.isExcavationTarget(target,plane);
+    if(!excavation&&(true3D||model.selected?.kind===Kind.GENERAL))return vec(target.x,target.y,target.z+.49);
+    return this.moveGeometry(plane,target,excavation).center;
+  }
   renderedSolid(solids,x,y,z){return this.solid(solids,x,y,z)&&(!this.layerFocus||z>=this.focusLayer&&z<=this.focusLayer+1)}
   cellFaceGeometry(cell,normal){const center=vec(cell.x,cell.y,cell.z+.5);let u,v;if(normal.x){u=vec(0,normal.x>0?1:-1,0);v=vec(0,0,1)}else if(normal.y){u=vec(normal.y>0?-1:1,0,0);v=vec(0,0,1)}else{u=vec(1,0,0);v=vec(0,normal.z>0?1:-1,0)}return{center:add(center,mul(normal,.5)),u,v,normal}}
   cellFaces(cell,solids){const normals=[vec(1,0,0),vec(-1,0,0),vec(0,1,0),vec(0,-1,0),vec(0,0,1),vec(0,0,-1)];return normals.filter(n=>!this.renderedSolid(solids,cell.x+n.x,cell.y+n.y,cell.z+n.z)).map(n=>this.cellFaceGeometry(cell,n))}
@@ -116,9 +119,9 @@ export class WorldRenderer {
   pickCell(point,solids,pieces){const direction=this.rayDirection(point),occupied=new Set(pieces.map(piece=>`${piece.position.x},${piece.position.y},${piece.position.z}`));let best=null,bestDistance=Infinity;for(let cx=0;cx<8;cx++)for(let cy=0;cy<8;cy++)for(let cz=0;cz<16;cz++){const cell={x:cx,y:cy,z:cz};if(!this.renderedSolid(solids,cx,cy,cz)||occupied.has(`${cx},${cy},${cz}`))continue;for(const face of this.cellFaces(cell,solids)){const denominator=dot(direction,face.normal);if(denominator>=-1e-5)continue;const distance=dot(sub(face.center,this.camera),face.normal)/denominator;if(distance<=0||distance>=bestDistance)continue;const offset=sub(add(this.camera,mul(direction,distance)),face.center);if(Math.abs(dot(offset,face.u))>.5||Math.abs(dot(offset,face.v))>.5)continue;best=cell;bestDistance=distance}}return best?{cell:best,distance:bestDistance}:null}
   pieceDistance(direction,piece){const radius=.22,height=.9,ox=this.camera.x-piece.position.x,oy=this.camera.y-piece.position.y,a=direction.x*direction.x+direction.y*direction.y;let best=Infinity;if(a>1e-6){const b=2*(ox*direction.x+oy*direction.y),c=ox*ox+oy*oy-radius*radius,discriminant=b*b-4*a*c;if(discriminant>=0){const root=Math.sqrt(discriminant);for(const distance of [(-b-root)/(2*a),(-b+root)/(2*a)]){const z=this.camera.z+direction.z*distance;if(distance>0&&z>=piece.position.z&&z<=piece.position.z+height)best=Math.min(best,distance)}}}if(Math.abs(direction.z)>1e-6)for(const z of [piece.position.z,piece.position.z+height]){const distance=(z-this.camera.z)/direction.z,x=ox+direction.x*distance,y=oy+direction.y*distance;if(distance>0&&x*x+y*y<=radius*radius)best=Math.min(best,distance)}return best}
   pickPiece(point,pieces){const direction=this.rayDirection(point);let best=null,bestDistance=Infinity;for(const piece of pieces){const distance=this.pieceDistance(direction,piece);if(distance<bestDistance){best=piece;bestDistance=distance}}return best?{piece:best,distance:bestDistance}:null}
-  moveGeometry(model,target,excavation){
-    if(model.plane===Plane.XZ){const n=this.camera.y>=target.y?vec(0,1,0):vec(0,-1,0),off=excavation?.505:.012;return{center:add(vec(target.x,target.y,target.z+.49),mul(n,off)),u:vec(1,0,0),v:vec(0,0,1),normal:n}}
-    if(model.plane===Plane.YZ){const n=this.camera.x>=target.x?vec(1,0,0):vec(-1,0,0),off=excavation?.505:.012;return{center:add(vec(target.x,target.y,target.z+.49),mul(n,off)),u:vec(0,1,0),v:vec(0,0,1),normal:n}}
+  moveGeometry(plane,target,excavation){
+    if(plane===Plane.XZ){const n=this.camera.y>=target.y?vec(0,1,0):vec(0,-1,0),off=excavation?.505:.012;return{center:add(vec(target.x,target.y,target.z+.49),mul(n,off)),u:vec(1,0,0),v:vec(0,0,1),normal:n}}
+    if(plane===Plane.YZ){const n=this.camera.x>=target.x?vec(1,0,0):vec(-1,0,0),off=excavation?.505:.012;return{center:add(vec(target.x,target.y,target.z+.49),mul(n,off)),u:vec(0,1,0),v:vec(0,0,1),normal:n}}
     const above=this.camera.z>=target.z+.5,normal=vec(0,0,above?1:-1),z=excavation?(above?target.z+1.025:target.z-.025):target.z+(above?.025:-.025);return{center:vec(target.x,target.y,z),u:vec(1,0,0),v:vec(0,above?1:-1,0),normal};
   }
   solid(solids,x,y,z){return x>=0&&x<8&&y>=0&&y<8&&z>=0&&z<16&&solids[x*128+y*16+z]===1}
@@ -143,8 +146,11 @@ export class WorldRenderer {
     if(this.layerFocus)for(let layer=focusStart;layer<=focusStart+1;layer++){const z=layer+.012,c=vec(3.5,3.5,z);mesh.quad(vec(-.55,-.55,z),vec(7.55,-.55,z),vec(7.55,7.55,z),vec(-.55,7.55,z),color(65,235,213,22),true);mesh.planeFrame(c,vec(1,0,0),vec(0,1,0),8.18,color(93,255,229,155),.035,vec(0,0,1))}
   }
   buildHints(mesh,model,moves){
-    for(const target of moves){const out=model.predictOutcome(target),col=out===Outcome.FATAL?color(255,76,86,215):(out===Outcome.EXCAVATION||out===Outcome.CRATER)?color(255,185,72,210):color(72,245,209,190),g=this.moveGeometry(model,target,model.isExcavationTarget(target)),h=.39;
-      if(this.isTrue3DDestination(model,target)&&!model.isExcavationTarget(target)){mesh.box(vec(target.x,target.y,target.z+.49),vec(.34,.34,.34),col,true);continue}
+    for(const move of moves){
+      const {target,plane,true3D}=move,out=model.previewMove(move),excavation=out===Outcome.EXCAVATION;
+      const col=out===Outcome.FATAL?color(255,76,86,215):(excavation||out===Outcome.CRATER)?color(255,185,72,210):color(72,245,209,190);
+      if(!excavation&&(true3D||model.selected?.kind===Kind.GENERAL)){mesh.box(vec(target.x,target.y,target.z+.49),vec(.34,.34,.34),col,true);continue}
+      const g=this.moveGeometry(plane,target,excavation),h=.39;
       const a=sub(sub(g.center,mul(g.u,h)),mul(g.v,h)),b=add(sub(g.center,mul(g.v,h)),mul(g.u,h)),c=add(add(g.center,mul(g.u,h)),mul(g.v,h)),d=add(sub(g.center,mul(g.u,h)),mul(g.v,h));
       if(dot(cross(sub(b,a),sub(c,a)),g.normal)>=0)mesh.quad(a,b,c,d,col,true);else mesh.quad(d,c,b,a,col,true);mesh.planeFrame(add(g.center,mul(g.normal,.006)),g.u,g.v,.78,shade(col,1.3),.025,g.normal);
     }

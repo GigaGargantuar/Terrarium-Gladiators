@@ -9,7 +9,10 @@ public enum PieceKind { Pawn, Knight, Bishop, Rook, Queen, King, Trishop, Genera
 [Flags]
 public enum GeneralComponent { None = 0, Orthogonal = 1, PlaneDiagonal = 2, SpaceDiagonal = 4 }
 public enum MovementPlane { XY, XZ, YZ }
+[Flags]
+public enum MovementFilter { All = 0, XY = 1, XZ = 2, YZ = 4, True3D = 8 }
 public enum MoveOutcome { Safe, CraterSurvived, Excavation, Fatal }
+public readonly record struct MoveOption(Int3 Target, MovementPlane Plane, bool IsTrue3D);
 
 public readonly record struct Int3(int X, int Y, int Z)
 {
@@ -280,16 +283,20 @@ public sealed class TerrariumModel
 
     private void AddGenerals(Side side, int homeY)
     {
+        const GeneralComponent compound = GeneralComponent.SpaceDiagonal | GeneralComponent.PlaneDiagonal | GeneralComponent.Orthogonal;
         GeneralComponent[] canopy =
         [
-            GeneralComponent.Orthogonal,
-            GeneralComponent.Orthogonal | GeneralComponent.PlaneDiagonal,
             GeneralComponent.SpaceDiagonal,
-            GeneralComponent.Orthogonal
+            GeneralComponent.PlaneDiagonal,
+            GeneralComponent.Orthogonal,
+            compound, compound,
+            GeneralComponent.Orthogonal,
+            GeneralComponent.PlaneDiagonal,
+            GeneralComponent.SpaceDiagonal
         ];
         for (var i = 0; i < canopy.Length; i++)
             Pieces.Add(new ChessPiece { Id = _nextId++, Side = side, Kind = PieceKind.General,
-                Position = new Int3(i + 2, homeY, 10), GeneralComponents = canopy[i] });
+                Position = new Int3(i, homeY, 10), GeneralComponents = canopy[i] });
     }
 
     public void SetPlane(MovementPlane plane)
@@ -310,7 +317,7 @@ public sealed class TerrariumModel
         SelectedId = id;
         Message = piece.Kind == PieceKind.General
             ? $"{piece.Side} General selected. Components {GeneralComponentId(piece.GeneralComponents)}."
-            : $"{piece.Side} {piece.Kind} selected on {Plane}.";
+            : $"{piece.Side} {piece.Kind} selected.";
         return true;
     }
 
@@ -320,6 +327,42 @@ public sealed class TerrariumModel
 
     public IReadOnlyList<Int3> LegalMoves(ChessPiece? piece = null, bool split = false) =>
         LegalMoves(piece, true, split);
+
+    public IReadOnlyList<MoveOption> MoveOptions(MovementFilter filter = MovementFilter.All, bool split = false)
+    {
+        if (Selected is not { } piece || Winner is not null || PendingPromotionPieceId is not null)
+            return Array.Empty<MoveOption>();
+
+        var moves = new List<MoveOption>();
+        var seen = new HashSet<Int3>();
+        var originalPlane = Plane;
+        var onlyTrue3D = filter.HasFlag(MovementFilter.True3D);
+        try
+        {
+            foreach (var plane in Enum.GetValues<MovementPlane>())
+            {
+                var planeFilter = (MovementFilter)(1 << (int)plane);
+                if (!onlyTrue3D && filter != MovementFilter.All && !filter.HasFlag(planeFilter)) continue;
+                Plane = plane;
+                foreach (var target in LegalMoves(piece, split))
+                {
+                    var delta = target - piece.Position;
+                    var isTrue3D = delta.X != 0 && delta.Y != 0 && delta.Z != 0;
+                    var inPlane = plane switch
+                    {
+                        MovementPlane.XY => delta.Z == 0,
+                        MovementPlane.XZ => delta.Y == 0,
+                        _ => delta.X == 0
+                    };
+                    var visible = onlyTrue3D ? isTrue3D : inPlane || (isTrue3D && filter == MovementFilter.All);
+                    if (visible && seen.Add(target)) moves.Add(new MoveOption(target, plane, isTrue3D));
+                }
+                if (onlyTrue3D) break;
+            }
+        }
+        finally { Plane = originalPlane; }
+        return moves;
+    }
 
     private IReadOnlyList<Int3> LegalMoves(ChessPiece? piece, bool includeCastling, bool split)
     {
@@ -1339,6 +1382,14 @@ public sealed class TerrariumModel
         return !pieceBreaksFall && (movingTower || fall >= 4)
             ? MoveOutcome.Fatal
             : MoveOutcome.CraterSurvived;
+    }
+
+    public MoveOutcome PredictOutcome(MoveOption move)
+    {
+        var previousPlane = Plane;
+        Plane = move.Plane;
+        try { return PredictOutcome(move.Target); }
+        finally { Plane = previousPlane; }
     }
 
     public static string CellName(Int3 p) => $"{(char)('A' + p.X)}{p.Y + 1}·{p.Z}";

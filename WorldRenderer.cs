@@ -46,7 +46,7 @@ public sealed class WorldRenderer : IDisposable
     }
 
     public void Draw(TerrariumModel model, bool[,,]? terrainOverride, bool[,,]? mineOverride,
-        IReadOnlySet<Int3>? clueOverride, IReadOnlyList<RenderPiece> pieces, IReadOnlyList<Int3> legalMoves,
+        IReadOnlySet<Int3>? clueOverride, IReadOnlyList<RenderPiece> pieces, IReadOnlyList<MoveOption> legalMoves,
         bool showBotMarks)
     {
         UpdateCamera();
@@ -79,13 +79,14 @@ public sealed class WorldRenderer : IDisposable
         return new Vector2(projected.X, projected.Y);
     }
 
-    public Vector2 ProjectTarget(TerrariumModel model, Int3 target)
+    public Vector2 ProjectTarget(TerrariumModel model, MoveOption move)
     {
         UpdateCamera();
-        var excavation = model.IsExcavationTarget(target);
-        var center = IsTrue3DDestination(model, target) && !excavation
+        var target = move.Target;
+        var excavation = model.IsSolid(target);
+        var center = !excavation && (move.IsTrue3D || model.Selected?.Kind == PieceKind.General)
             ? new Vector3(target.X, target.Y, target.Z + .49f)
-            : MoveHintGeometry(model, target, excavation).Center;
+            : MoveHintGeometry(move.Plane, target, excavation).Center;
         var projected = _worldViewport.Project(center, _projection, _view, Matrix.Identity);
         return new Vector2(projected.X, projected.Y);
     }
@@ -337,24 +338,24 @@ public sealed class WorldRenderer : IDisposable
         return (cellCenter + normal * .5f, u, v, normal);
     }
 
-    private void BuildMoveHints(TerrariumModel model, IReadOnlyList<Int3> moves)
+    private void BuildMoveHints(TerrariumModel model, IReadOnlyList<MoveOption> moves)
     {
-        foreach (var target in moves)
+        foreach (var move in moves)
         {
-            var excavation = model.IsExcavationTarget(target);
-            var outcome = model.PredictOutcome(target);
+            var target = move.Target;
+            var outcome = model.PredictOutcome(move);
             var color = outcome switch
             {
                 MoveOutcome.Excavation or MoveOutcome.CraterSurvived => new Color(255, 185, 72, 210),
                 MoveOutcome.Fatal => new Color(255, 76, 86, 215),
                 _ => new Color(72, 245, 209, 190)
             };
-            if (IsTrue3DDestination(model, target) && !excavation)
+            if (outcome != MoveOutcome.Excavation && (move.IsTrue3D || model.Selected?.Kind == PieceKind.General))
             {
                 AddBox(new Vector3(target.X, target.Y, target.Z + .49f), new Vector3(.34f), color, true);
                 continue;
             }
-            var geometry = MoveHintGeometry(model, target, excavation);
+            var geometry = MoveHintGeometry(move.Plane, target, outcome == MoveOutcome.Excavation);
             const float halfSize = .39f;
             AddQuad(geometry.Center - geometry.U * halfSize - geometry.V * halfSize,
                 geometry.Center + geometry.U * halfSize - geometry.V * halfSize,
@@ -363,13 +364,6 @@ public sealed class WorldRenderer : IDisposable
             AddPlaneFrame(geometry.Center + geometry.Normal * .006f, geometry.U, geometry.V,
                 .78f, Color.Multiply(color, 1.3f), .025f);
         }
-    }
-
-    private static bool IsTrue3DDestination(TerrariumModel model, Int3 target)
-    {
-        if (model.Selected is not { } piece) return false;
-        var delta = target - piece.Position;
-        return piece.Kind == PieceKind.General || delta.X != 0 && delta.Y != 0 && delta.Z != 0;
     }
 
     private void BuildClues(TerrariumModel model, bool[,,] solids, bool[,,] mines, IReadOnlySet<Int3> revealedClues)
@@ -440,20 +434,20 @@ public sealed class WorldRenderer : IDisposable
     }
 
     private (Vector3 Center, Vector3 U, Vector3 V, Vector3 Normal) MoveHintGeometry(
-        TerrariumModel model, Int3 target, bool excavation)
+        MovementPlane plane, Int3 target, bool excavation)
     {
         // XY destinations sit on the landing surface. Vertical destinations
         // occupy the center of their cell and face the selected movement plane.
         // Excavation hints are moved to the camera-facing cell face so the
         // depth buffer does not hide them inside the terrain being excavated.
-        if (model.Plane == MovementPlane.XZ)
+        if (plane == MovementPlane.XZ)
         {
             var normal = CameraFacingNormal(Vector3.UnitY, target.Y);
             var offset = excavation ? .505f : .012f;
             return (new Vector3(target.X, target.Y, target.Z + .49f) + normal * offset,
                 Vector3.UnitX, Vector3.UnitZ, normal);
         }
-        if (model.Plane == MovementPlane.YZ)
+        if (plane == MovementPlane.YZ)
         {
             var normal = CameraFacingNormal(Vector3.UnitX, target.X);
             var offset = excavation ? .505f : .012f;

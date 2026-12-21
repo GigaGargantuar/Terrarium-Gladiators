@@ -74,10 +74,18 @@ public sealed class Game1 : Game
     private int _botSearchVersion;
     private MatchMode _matchMode = MatchMode.PlayerVsBot;
     private int _scoutPatternIndex;
+    private readonly Dictionary<Keys, Side> _movementFilterOwners = new();
 
-    private readonly Rectangle[] _planeButtons =
+    private static readonly (Keys Key, Keys Numpad, string Label, MovementFilter Filter)[] MovementFilters =
+    [
+        (Keys.D1, Keys.NumPad1, "YZ", MovementFilter.YZ),
+        (Keys.D2, Keys.NumPad2, "XZ", MovementFilter.XZ),
+        (Keys.D3, Keys.NumPad3, "XY", MovementFilter.XY),
+        (Keys.D4, Keys.NumPad4, "3D", MovementFilter.True3D)
+    ];
+    private readonly Rectangle[] _filterChips =
     {
-        new(1090, 238, 88, 44), new(1187, 238, 88, 44), new(1284, 238, 88, 44)
+        new(1090, 238, 66, 44), new(1162, 238, 66, 44), new(1234, 238, 66, 44), new(1306, 238, 66, 44)
     };
     private readonly Rectangle[] _promotionButtons =
     {
@@ -208,14 +216,7 @@ public sealed class Game1 : Game
             _showBotMarks = !_showBotMarks;
         if (IsHumanTurn && _model.MinesweeperEnabled && Pressed(keyboard, Keys.X)) CycleScoutPattern();
         if (IsHumanTurn && _model.MinesweeperEnabled && Pressed(keyboard, Keys.S)) Scout();
-        if (IsHumanTurn && (Pressed(keyboard, Keys.D1) || Pressed(keyboard, Keys.NumPad1)))
-            _model.SetPlane(MovementPlane.XY);
-        if (IsHumanTurn && (Pressed(keyboard, Keys.D2) || Pressed(keyboard, Keys.NumPad2)))
-            _model.SetPlane(MovementPlane.XZ);
-        if (IsHumanTurn && (Pressed(keyboard, Keys.D3) || Pressed(keyboard, Keys.NumPad3)))
-            _model.SetPlane(MovementPlane.YZ);
-        if (IsHumanTurn && Pressed(keyboard, Keys.Space))
-            _model.SetPlane((MovementPlane)(((int)_model.Plane + 1) % 3));
+        UpdateMovementFilters(keyboard);
         if (!promotionReady && Pressed(keyboard, Keys.Q)) _world.Yaw -= MathHelper.PiOver2;
         if (Pressed(keyboard, Keys.E)) _world.Yaw += MathHelper.PiOver2;
         if (keyboard.IsKeyDown(Keys.Up))
@@ -276,6 +277,39 @@ public sealed class Game1 : Game
 
     private bool Pressed(KeyboardState current, Keys key) => current.IsKeyDown(key) && !_oldKeyboard.IsKeyDown(key);
 
+    private void UpdateMovementFilters(KeyboardState keyboard)
+    {
+        if (!IsActive)
+        {
+            _movementFilterOwners.Clear();
+            return;
+        }
+        foreach (var (key, numpad, _, _) in MovementFilters)
+        {
+            UpdateMovementFilterKey(keyboard, key);
+            UpdateMovementFilterKey(keyboard, numpad);
+        }
+    }
+
+    private void UpdateMovementFilterKey(KeyboardState keyboard, Keys key)
+    {
+        if (!keyboard.IsKeyDown(key)) _movementFilterOwners.Remove(key);
+        else if (Pressed(keyboard, key) && IsHumanTurn && !_showHelp && _model.PendingPromotionPieceId is null)
+            _movementFilterOwners[key] = _model.Turn;
+    }
+
+    private MovementFilter ActiveMovementFilter()
+    {
+        var active = MovementFilter.All;
+        foreach (var (key, numpad, _, filter) in MovementFilters)
+        {
+            if ((_movementFilterOwners.TryGetValue(key, out var owner) && owner == _model.Turn) ||
+                (_movementFilterOwners.TryGetValue(numpad, out owner) && owner == _model.Turn))
+                active |= filter;
+        }
+        return active.HasFlag(MovementFilter.True3D) ? MovementFilter.True3D : active;
+    }
+
     private Point ToVirtualPoint(Point screenPoint)
     {
         var bounds = AspectFitRectangle(GraphicsDevice.PresentationParameters.BackBufferWidth,
@@ -299,6 +333,7 @@ public sealed class Game1 : Game
     {
         _matchMode = MatchMode.PlayerVsBot;
         _model.Reset();
+        _movementFilterOwners.Clear();
         _positionVersion++;
         _botDelayRemaining = BotMoveDelay;
         _botMoveUnavailable = false;
@@ -308,6 +343,7 @@ public sealed class Game1 : Game
     private void ToggleMinesweeper()
     {
         _model.SetMinesweeperEnabled(!_model.MinesweeperEnabled);
+        _movementFilterOwners.Clear();
         _positionVersion++; _botDelayRemaining = BotMoveDelay; _botMoveUnavailable = false; _scoutPatternIndex = 0; ClearTransition();
     }
 
@@ -330,6 +366,7 @@ public sealed class Game1 : Game
     {
         if (_matchMode == mode) return;
         _matchMode = mode;
+        _movementFilterOwners.Clear();
         // Changing who controls each side must not alter the board or history.
         // Versioning invalidates any search started under the previous mode.
         _positionVersion++;
@@ -490,22 +527,16 @@ public sealed class Game1 : Game
         if (_model.MinesweeperEnabled && new Rectangle(1090, 462, 186, 22).Contains(point)) { CycleScoutPattern(); return; }
         if (_model.MinesweeperEnabled && new Rectangle(1282, 462, 90, 22).Contains(point)) { Scout(); return; }
 
-        for (var i = 0; i < _planeButtons.Length; i++)
-        {
-            if (!_planeButtons[i].Contains(point)) continue;
-            if (IsHumanTurn) _model.SetPlane((MovementPlane)i);
-            return;
-        }
         if (!IsHumanTurn) return;
         if (point.X >= 1050) return;
 
         if (_model.Selected is not null)
         {
-            var target = _model.LegalMoves(split: split)
+            var target = _model.MoveOptions(ActiveMovementFilter(), split)
                 .Select(move => (Move: move, Distance: Vector2.Distance(point.ToVector2(), _world.ProjectTarget(_model, move))))
                 .Where(candidate => candidate.Distance < 30f)
                 .OrderBy(candidate => candidate.Distance)
-                .Select(candidate => (Int3?)candidate.Move)
+                .Select(candidate => (MoveOption?)candidate.Move)
                 .FirstOrDefault();
             if (target is { } destination)
             {
@@ -516,7 +547,8 @@ public sealed class Game1 : Game
                 var minesBefore = (bool[,,])_model.Mines.Clone();
                 var cluesBefore = new HashSet<Int3>(_model.RevealedClues);
                 var piecesBefore = _model.Pieces.Select(piece => piece.Clone()).ToList();
-                if (_model.TryMove(destination, split))
+                _model.SetPlane(destination.Plane);
+                if (_model.TryMove(destination.Target, split))
                 {
                     _positionVersion++;
                     StartTransition(movingId, from, terrainBefore, minesBefore, cluesBefore, piecesBefore);
@@ -698,10 +730,11 @@ public sealed class Game1 : Game
         GraphicsDevice.Clear(new Color(7, 11, 20));
         DrawBackdrop();
         var split = IsSplitting(_oldKeyboard);
-        var legalMoves = _preImpactTerrain is null ? _model.LegalMoves(split: split) : Array.Empty<Int3>();
+        var filter = ActiveMovementFilter();
+        var legalMoves = _preImpactTerrain is null && IsHumanTurn ? _model.MoveOptions(filter, split) : Array.Empty<MoveOption>();
         _world.Draw(_model, _preImpactTerrain, _preImpactMines, _preImpactClues,
             RenderPieces(), legalMoves, _showBotMarks);
-        DrawInterface(split);
+        DrawInterface(split, filter);
 
         GraphicsDevice.SetRenderTarget(null);
         GraphicsDevice.Clear(new Color(3, 6, 12));
@@ -780,7 +813,7 @@ public sealed class Game1 : Game
         _spriteBatch.End();
     }
 
-    private void DrawInterface(bool split)
+    private void DrawInterface(bool split, MovementFilter filter)
     {
         _spriteBatch.Begin(samplerState: SamplerState.PointClamp);
         DrawWorldLabels();
@@ -806,11 +839,12 @@ public sealed class Game1 : Game
         };
         DrawText(selection, new Vector2(1090, 183), new Color(139, 170, 173), .55f);
 
-        DrawText("MOVEMENT PLANE", new Vector2(1090, 211), new Color(104, 137, 145), .48f);
+        DrawText("MOVE FILTERS (HOLD)", new Vector2(1090, 211), new Color(104, 137, 145), .48f);
         if (TerrariumModel.CanSplit(_model.Selected))
             DrawText(split ? "CHOOSE SPLIT DESTINATION" : "SHIFT-CLICK TO SPLIT", new Vector2(1221, 213),
                 split ? new Color(82, 241, 216) : new Color(129, 162, 167), .40f);
-        for (var i = 0; i < 3; i++) DrawButton(_planeButtons[i], ((MovementPlane)i).ToString(), (int)_model.Plane == i, i + 1);
+        for (var i = 0; i < MovementFilters.Length; i++)
+            DrawFilterChip(_filterChips[i], MovementFilters[i].Label, filter.HasFlag(MovementFilters[i].Filter), i + 1);
         DrawText("TEAL safe   ·   YELLOW crater/dig   ·   RED fatal", new Vector2(1090, 291), new Color(111, 145, 149), .39f);
 
         DrawText("FIELD REPORT", new Vector2(1090, 314), new Color(104, 137, 145), .48f);
@@ -878,7 +912,7 @@ public sealed class Game1 : Game
         _spriteBatch.Draw(_pixel, panel, new Color(16, 25, 39)); Border(panel, new Color(72, 224, 207), 2);
         DrawText("THE TERRARIUM IN TRUE 3D", new Vector2(350, 171), new Color(82, 241, 216), 1.05f);
         DrawText("The perspective camera starts at 45° with adjustable orbit, elevation, Z, and zoom.", new Vector2(350, 213), new Color(175, 192, 188), .56f);
-        DrawHelpStep(1, 350, 267, "SELECT", "Click a sculpted piece, then choose a highlighted 3D destination.");
+        DrawHelpStep(1, 350, 267, "SELECT AND FILTER", "Click a piece to see all its moves. Hold 1/2/3 for planes or 4 for true 3D.");
         DrawHelpStep(2, 350, 340, "MOVE THE CAMERA", "Drag X/Y to orbit, use Up / Down to shift Z, and scroll outside layer focus to zoom.");
         DrawHelpStep(3, 350, 413, "ISOLATE DEPTH", "Middle-click, then scroll through adjacent two-layer windows. Other layers are hidden.");
         DrawHelpStep(4, 350, 486, "CLIMB OR EXCAVATE", "Pawns hop vertically anywhere; YZ climbs and upward digging still use walls.");
@@ -895,7 +929,7 @@ public sealed class Game1 : Game
         DrawText(body, new Vector2(x + 67, y + 27), new Color(143, 165, 166), .49f);
     }
 
-    private void DrawButton(Rectangle rect, string label, bool active, int key)
+    private void DrawFilterChip(Rectangle rect, string label, bool active, int key)
     {
         _spriteBatch.Draw(_pixel, rect, active ? new Color(37, 100, 99) : new Color(25, 35, 49));
         Border(rect, active ? new Color(77, 239, 215) : new Color(52, 72, 83), active ? 2 : 1);

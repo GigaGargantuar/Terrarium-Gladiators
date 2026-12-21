@@ -3,7 +3,7 @@
 A local single-player isometric chess prototype built with MonoGame. The board is an
 8×8×16 play space: an 8×8×8 destructible cube occupies the lower half, and the
 standard chess position begins on its top face at Z8.
-Four floating Generals per side defend the center of each back rank.
+Eight floating Generals per side defend each back rank.
 
 ## Browser / GitHub Pages edition
 
@@ -57,7 +57,7 @@ To run from source:
 dotnet run
 ```
 
-Click a piece, choose its movement plane, then click a highlighted destination.
+Click a piece to show all legal moves, then click a highlighted destination.
 In the desktop app, choose same-device PvP, Player vs Bot (White player), or Bot
 vs Bot from the mode selector. The browser edition also offers P2P Multiplayer,
 described above. The bot searches one reply deep, evaluates material and piece
@@ -80,8 +80,10 @@ is a direct excavation or a survivable crater-producing impact, and red means
 the moving piece cannot survive the fall. A General can turn a long drop into
 a safe landing.
 
-- `1`, `2`, `3`: switch between XY, XZ, and YZ movement planes
-- `Space`: cycle the movement plane
+- Hold `1` for the X plane (YZ), `2` for the Y plane (XZ), or `3` for the Z plane (XY).
+  Hold several together to show moves in those planes.
+- Hold `4` to show only moves that change all three coordinates. It takes priority
+  over the plane filters. Release the filters to see all moves again.
 - `M`: toggle the optional Minesweeper addon (restarts the match)
 - `B`: show or hide the bot's blue clear markers and orange mine flags
 - `X`: cycle the selected piece's scouting pattern; `S`: scan for free
@@ -109,9 +111,9 @@ a safe landing.
 ## Implemented rules
 
 - Standard pieces begin in the standard chess arrangement.
-- The trial canopy places Generals on C, D, E, and F of each home rank at Z10.
-  Their masks, in space-diagonal, plane-diagonal, orthogonal order, are
-  `0-0-1`, `0-1-1`, `1-0-0`, and `0-0-1`.
+- Each home rank has a General at Z10 above every starting piece. Above the king
+  and queen the mask is `1-1-1`. Above bishops it is orthogonal (`0-0-1`), above
+  knights it is plane-diagonal (`0-1-0`), and above rooks it is space-diagonal (`1-0-0`).
 - Generals float and can step one cell in each direction allowed by their mask,
   across all movement planes. Terrain blocks them. Move into a friendly General
   with no component in common to merge their masks. In split mode, the direction

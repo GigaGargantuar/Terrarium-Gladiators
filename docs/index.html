@@ -8,7 +8,7 @@
   <title>Terrarium Gladiators</title>
   <link rel="icon" href="assets/icon.svg" type="image/svg+xml">
   <link rel="manifest" href="manifest.webmanifest">
-  <link rel="stylesheet" href="styles.css?v=generals">
+  <link rel="stylesheet" href="styles.css?v=move-filters">
 </head>
 <body>
   <a class="skip-link" href="#board">Skip to the arena</a>
@@ -49,11 +49,12 @@
       </section>
 
       <section>
-        <h2>MOVEMENT PLANE</h2>
-        <div id="plane-buttons" class="plane-buttons" role="radiogroup" aria-label="Movement plane">
-          <button data-plane="XY" role="radio" aria-checked="true"><b>XY</b><kbd>1</kbd></button>
-          <button data-plane="XZ" role="radio" aria-checked="false"><b>XZ</b><kbd>2</kbd></button>
-          <button data-plane="YZ" role="radio" aria-checked="false"><b>YZ</b><kbd>3</kbd></button>
+        <h2>MOVE FILTERS</h2>
+        <div class="plane-buttons" role="group" aria-label="Hold to filter moves">
+          <button type="button" data-move-filter="YZ" aria-pressed="false" aria-label="X plane (YZ)" aria-keyshortcuts="1" title="Hold 1 for the X plane (YZ)"><b>X</b><kbd>1</kbd></button>
+          <button type="button" data-move-filter="XZ" aria-pressed="false" aria-label="Y plane (XZ)" aria-keyshortcuts="2" title="Hold 2 for the Y plane (XZ)"><b>Y</b><kbd>2</kbd></button>
+          <button type="button" data-move-filter="XY" aria-pressed="false" aria-label="Z plane (XY)" aria-keyshortcuts="3" title="Hold 3 for the Z plane (XY)"><b>Z</b><kbd>3</kbd></button>
+          <button type="button" data-move-filter="3D" aria-pressed="false" aria-label="True 3D only" aria-keyshortcuts="4" title="Hold 4 for true 3D moves only"><b>3D</b><kbd>4</kbd></button>
         </div>
         <p class="legend"><i class="safe"></i> TEAL safe&nbsp;&nbsp;·&nbsp;&nbsp;<i class="impact"></i> YELLOW crater/dig&nbsp;&nbsp;·&nbsp;&nbsp;<i class="fatal"></i> RED fatal</p>
       </section>
@@ -100,7 +101,7 @@
       <p class="eyebrow">THE TERRARIUM IN TRUE 3D</p>
       <h1>Movement has a third axis.<br>Gravity has consequences.</h1>
       <div class="help-grid">
-        <section><b>01</b><h3>Select</h3><p>Click a sculpted piece, then choose a highlighted 3D destination.</p></section>
+        <section><b>01</b><h3>Select and filter</h3><p>Select a piece to see all its moves. Hold 1, 2, or 3 to combine X, Y, and Z plane filters. Hold 4 to show only moves that change all three coordinates.</p></section>
         <section><b>02</b><h3>Move the camera</h3><p>Drag through the full orbit, use Up / Down to shift the target, and scroll outside layer focus to zoom.</p></section>
         <section><b>03</b><h3>Isolate depth</h3><p>Middle-click, then scroll through adjacent two-layer windows.</p></section>
         <section><b>04</b><h3>Climb or excavate</h3><p>Pawns hop vertically anywhere; YZ climbs and upward digging still use walls.</p></section>
@@ -163,6 +164,6 @@
     </div>
   </dialog>
 
-  <script type="module" src="js/app.js?v=generals"></script>
+  <script type="module" src="js/app.js?v=move-filters"></script>
 </body>
 </html>

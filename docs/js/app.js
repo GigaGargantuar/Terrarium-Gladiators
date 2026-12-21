@@ -1,13 +1,16 @@
-import { TerrariumModel, Side, Kind, Plane, GeneralComponent, prepareBotTurn } from "./engine.js";
+import { TerrariumModel, Side, Kind, Plane, TRUE_3D, GeneralComponent, prepareBotTurn } from "./engine.js";
 import { WorldRenderer } from "./webgl-renderer.js";
 import { PeerSession } from "./p2p.js";
 
 const model=new TerrariumModel(),canvas=document.querySelector("#board"),renderer=new WorldRenderer(canvas);
-const ui={turn:document.querySelector("#turn-label"),message:document.querySelector("#message"),selected:document.querySelector("#selected-piece"),planes:[...document.querySelectorAll("[data-plane]")],mode:document.querySelector("#mode-select"),role:document.querySelector("#role-note"),mine:document.querySelector("#minesweeper-toggle"),botMarksRow:document.querySelector("#bot-marks-toggle-row"),botMarks:document.querySelector("#bot-marks-toggle"),scout:document.querySelector("#scout-controls"),scoutPattern:document.querySelector("#scout-pattern"),scoutButton:document.querySelector("#scout-button"),layer:document.querySelector("#layer-toggle"),depth:document.querySelector("#depth-slider"),depthOut:document.querySelector("#depth-output"),camera:document.querySelector("#camera-readout"),help:document.querySelector("#help-dialog"),promotion:document.querySelector("#promotion-dialog"),thinking:document.querySelector("#thinking"),deselect:document.querySelector(".deselect-note"),sidebar:document.querySelector(".sidebar"),networkTools:document.querySelector("#network-tools"),networkSummary:document.querySelector("#network-summary"),networkLeave:document.querySelector("#network-leave-button"),multiplayer:document.querySelector("#multiplayer-dialog"),multiplayerStatus:document.querySelector("#multiplayer-status"),multiplayerClose:document.querySelector("#multiplayer-close"),peerStart:document.querySelector("#peer-start"),hostStage:document.querySelector("#host-connection"),joinStage:document.querySelector("#join-connection"),hostButton:document.querySelector("#host-game-button"),joinButton:document.querySelector("#join-game-button"),inviteCode:document.querySelector("#peer-invite-code"),responseInput:document.querySelector("#peer-response-input"),hostInput:document.querySelector("#peer-host-input"),responseCode:document.querySelector("#peer-response-code"),copyInvite:document.querySelector("#copy-invite-button"),copyResponse:document.querySelector("#copy-response-button"),acceptResponse:document.querySelector("#accept-response-button"),createResponse:document.querySelector("#create-response-button"),multiplayerReturn:document.querySelector("#multiplayer-return-button"),undo:document.querySelector("#undo-button"),restart:document.querySelector("#restart-button")};
+const ui={turn:document.querySelector("#turn-label"),message:document.querySelector("#message"),selected:document.querySelector("#selected-piece"),mode:document.querySelector("#mode-select"),role:document.querySelector("#role-note"),mine:document.querySelector("#minesweeper-toggle"),botMarksRow:document.querySelector("#bot-marks-toggle-row"),botMarks:document.querySelector("#bot-marks-toggle"),scout:document.querySelector("#scout-controls"),scoutPattern:document.querySelector("#scout-pattern"),scoutButton:document.querySelector("#scout-button"),layer:document.querySelector("#layer-toggle"),depth:document.querySelector("#depth-slider"),depthOut:document.querySelector("#depth-output"),camera:document.querySelector("#camera-readout"),help:document.querySelector("#help-dialog"),promotion:document.querySelector("#promotion-dialog"),thinking:document.querySelector("#thinking"),deselect:document.querySelector(".deselect-note"),sidebar:document.querySelector(".sidebar"),networkTools:document.querySelector("#network-tools"),networkSummary:document.querySelector("#network-summary"),networkLeave:document.querySelector("#network-leave-button"),multiplayer:document.querySelector("#multiplayer-dialog"),multiplayerStatus:document.querySelector("#multiplayer-status"),multiplayerClose:document.querySelector("#multiplayer-close"),peerStart:document.querySelector("#peer-start"),hostStage:document.querySelector("#host-connection"),joinStage:document.querySelector("#join-connection"),hostButton:document.querySelector("#host-game-button"),joinButton:document.querySelector("#join-game-button"),inviteCode:document.querySelector("#peer-invite-code"),responseInput:document.querySelector("#peer-response-input"),hostInput:document.querySelector("#peer-host-input"),responseCode:document.querySelector("#peer-response-code"),copyInvite:document.querySelector("#copy-invite-button"),copyResponse:document.querySelector("#copy-response-button"),acceptResponse:document.querySelector("#accept-response-button"),createResponse:document.querySelector("#create-response-button"),multiplayerReturn:document.querySelector("#multiplayer-return-button"),undo:document.querySelector("#undo-button"),restart:document.querySelector("#restart-button")};
 let botWorker=null,botTimer=null,positionVersion=0,dirty=true,lastTime=performance.now(),pointerStart=null,pointerLast=null,dragging=false;
 const MatchMode=Object.freeze({PVP:"pvp",PVBOT:"pvbot",BOTVBOT:"botvbot",P2P:"p2p"});
-const P2P_PROTOCOL = 2;
+const P2P_PROTOCOL = 3;
 const splitButton = document.querySelector("#split-general");
+const filterButtons = [...document.querySelectorAll("[data-move-filter]")];
+const filtersByKey = [Plane.YZ, Plane.XZ, Plane.XY, TRUE_3D];
+const heldMoveFilters = new Map();
 let splitGeneralId = null, splitModifier = false;
 let matchMode=MatchMode.PVBOT,falls=[],terrainBreaks=[],pieceRemovals=[],preImpactSolids=null,preImpactMines=null,preImpactClues=null,preImpactPieces=null,impactTime=0,transitionElapsed=0,pendingBot=false;
 let p2pPreviousMode=MatchMode.PVBOT,p2pLocalSide=null,p2pConnected=false,p2pPeerReady=false,p2pStatus="Choose whether to host or join.",p2pSequence=0,p2pSetupVersion=0,pendingPeerMessages=[];
@@ -26,7 +29,33 @@ const compoundSelected = () => {
 const splitMode = () => compoundSelected() && (splitModifier || splitGeneralId === model.selectedId);
 const componentId = mask => [GeneralComponent.SPACE_DIAGONAL, GeneralComponent.PLANE_DIAGONAL, GeneralComponent.ORTHOGONAL]
   .map(component => Number((mask & component) !== 0)).join("-");
-const selectedMoves = () => model.legalMoves(model.selected, true, splitMode());
+const filterSide = () => matchMode === MatchMode.P2P ? p2pLocalSide
+  : matchMode === MatchMode.PVBOT ? Side.WHITE : matchMode === MatchMode.PVP ? model.turn : null;
+const activeMoveFilters = () => {
+  const side = filterSide();
+  return new Set([...heldMoveFilters.values()].filter(hold => hold.side === side).map(hold => hold.filter));
+};
+const selectedMoves = () => model.visibleMoves(activeMoveFilters(), splitMode());
+
+function syncMoveFilters() {
+  const active = activeMoveFilters();
+  for (const button of filterButtons) {
+    const filter = button.dataset.moveFilter;
+    button.setAttribute("aria-pressed", String(active.has(filter) && (filter === TRUE_3D || !active.has(TRUE_3D))));
+  }
+  dirty = true;
+}
+
+function holdMoveFilter(source, filter) {
+  const side = filterSide();
+  if (!side || heldMoveFilters.has(source)) return;
+  heldMoveFilters.set(source, { side, filter });
+  syncMoveFilters();
+}
+
+function releaseMoveFilter(source) {
+  if (heldMoveFilters.delete(source)) syncMoveFilters();
+}
 
 function startBotWorker(){
   botWorker?.terminate();botWorker=new Worker(new URL("./bot-worker.js",import.meta.url),{type:"module"});
@@ -99,7 +128,7 @@ function syncUI(){
   ui.deselect.textContent=matchMode===MatchMode.P2P?"P2P moves are sent directly between browsers":model.minesweeperEnabled?"Empty cell: LMB safe · RMB flag":"Right-click to deselect";
   ui.botMarksRow.hidden=!model.minesweeperEnabled;
   ui.mine.disabled=matchMode===MatchMode.P2P;ui.undo.disabled=matchMode===MatchMode.P2P;ui.mode.disabled=matchMode===MatchMode.P2P;ui.networkTools.hidden=matchMode!==MatchMode.P2P;ui.sidebar.classList.toggle("network-active",matchMode===MatchMode.P2P);ui.networkSummary.textContent=p2pStatus;ui.networkLeave.hidden=matchMode!==MatchMode.P2P;ui.multiplayerReturn.hidden=!p2pConnected;
-  for(const button of ui.planes)button.setAttribute("aria-checked",String(button.dataset.plane===model.plane));
+  syncMoveFilters();
   const patterns=model.minesweeperEnabled&&piece?model.scoutPatterns(piece):[],previous=ui.scoutPattern.value;ui.scout.hidden=!patterns.length;ui.scoutPattern.replaceChildren(...patterns.map(pattern=>{const option=document.createElement("option");option.value=pattern;option.textContent=pattern.replaceAll("-"," ").toUpperCase();return option}));if(patterns.includes(previous))ui.scoutPattern.value=previous;
   ui.camera.textContent=`TRUE 3D / ${Math.round(renderer.elevation).toString().padStart(2,"0")}° / ZOOM ${Math.round(renderer.zoom*100).toString().padStart(3,"0")}%`;
   if(model.pendingPromotionPieceId!=null&&isHumanTurn()&&!transitionActive()&&!ui.promotion.open)ui.promotion.showModal();else if(ui.promotion.open&&!isHumanTurn())ui.promotion.close();dirty=true;
@@ -110,11 +139,10 @@ function draw(){
 function frame(now){const dt=Math.min(.05,(now-lastTime)/1000);lastTime=now;updateTransition(dt);if(dirty)draw();requestAnimationFrame(frame)}
 requestAnimationFrame(frame);new ResizeObserver(()=>{dirty=true}).observe(canvas);
 
-function setPlane(plane){if(!isHumanTurn()||model.winner||model.pendingPromotionPieceId!=null||transitionActive())return;model.setPlane(plane);syncUI()}
 function cyclePiece(backward=false){if(!isHumanTurn()||transitionActive())return;const pieces=model.pieces.filter(p=>p.side===model.turn).sort((a,b)=>a.id-b.id);if(!pieces.length)return;let i=pieces.findIndex(p=>p.id===model.selectedId);i=(i+(backward?-1:1)+pieces.length)%pieces.length;model.select(pieces[i].id);syncUI()}
-function reset(){if(matchMode===MatchMode.P2P)closeP2P("You left the P2P match.");clearTimeout(botTimer);pendingBot=false;preImpactSolids=null;preImpactMines=null;preImpactClues=null;preImpactPieces=null;falls=[];terrainBreaks=[];pieceRemovals=[];matchMode=MatchMode.PVBOT;ui.mode.value=matchMode;ui.mine.checked=model.minesweeperEnabled;model.reset();positionVersion++;startBotWorker();ui.thinking.hidden=true;if(ui.promotion.open)ui.promotion.close();if(ui.multiplayer.open)ui.multiplayer.close();syncUI();if(isBotTurn())queueBot()}
+function reset(){if(matchMode===MatchMode.P2P)closeP2P("You left the P2P match.");clearTimeout(botTimer);heldMoveFilters.clear();pendingBot=false;preImpactSolids=null;preImpactMines=null;preImpactClues=null;preImpactPieces=null;falls=[];terrainBreaks=[];pieceRemovals=[];matchMode=MatchMode.PVBOT;ui.mode.value=matchMode;ui.mine.checked=model.minesweeperEnabled;model.reset();positionVersion++;startBotWorker();ui.thinking.hidden=true;if(ui.promotion.open)ui.promotion.close();if(ui.multiplayer.open)ui.multiplayer.close();syncUI();if(isBotTurn())queueBot()}
 function setMatchMode(mode){
-  if(matchMode===mode)return;const priorMode=matchMode;if(priorMode===MatchMode.P2P)closeP2P("P2P connection closed.");clearTimeout(botTimer);pendingBot=false;matchMode=mode;positionVersion++;startBotWorker();ui.thinking.hidden=true;
+  if(matchMode===mode)return;const priorMode=matchMode;if(priorMode===MatchMode.P2P)closeP2P("P2P connection closed.");clearTimeout(botTimer);heldMoveFilters.clear();pendingBot=false;matchMode=mode;positionVersion++;startBotWorker();ui.thinking.hidden=true;
   if(mode===MatchMode.P2P){p2pPreviousMode=priorMode;p2pLocalSide=null;p2pConnected=false;p2pPeerReady=false;p2pSequence=0;pendingPeerMessages=[];p2pStatus="Choose whether to host or join.";resetPeerDialog();ui.multiplayer.showModal();syncUI();return}
   if(model.pendingPromotionPieceId!=null&&isBotTurn()){model.promote(Kind.QUEEN);if(ui.promotion.open)ui.promotion.close();positionVersion++;}
   syncUI();if(transitionActive())pendingBot=isBotTurn()&&!model.winner;else if(isBotTurn())queueBot();
@@ -196,19 +224,20 @@ function playMove(target, split) {
   startTransition(movingId, from, beforeSolids, beforeMines, beforeClues, beforePieces);
   return true;
 }
-function executeMove(target){
-  const action={type:"move",turn:model.turn,plane:model.plane,pieceId:model.selectedId,target:{...target},split:splitMode()};
+function executeMove({target, plane}){
+  const action={type:"move",turn:model.turn,plane,pieceId:model.selectedId,target:{...target},split:splitMode()};
+  model.setPlane(plane);
   if(playMove(target,action.split)){positionVersion++;pendingBot=model.pendingPromotionPieceId==null&&isBotTurn();if(matchMode===MatchMode.P2P)sendP2PAction(action)}syncUI();
 }
 function hitAt(point){
   if(!isHumanTurn()||model.winner||model.pendingPromotionPieceId!=null||transitionActive())return;
   const generalSelected = model.selected?.kind === Kind.GENERAL;
   const moveRadius = generalSelected ? Math.max(12, 18*renderer.width/1050) : Math.max(18,32*renderer.width/1050);
-  const moveHits = selectedMoves().map(target => {
-    const screen = renderer.project(renderer.targetPoint(model,target));
-    return {target, depth:screen.depth, distance:Math.hypot(point.x-screen.x,point.y-screen.y)};
-  }).filter(hit => hit.distance <= moveRadius).sort((a,b) => generalSelected ? a.distance-b.distance || a.depth-b.depth : a.depth-b.depth);
-  if(moveHits.length){executeMove(moveHits[0].target);return}
+  const moveHits = selectedMoves().map(move => {
+    const screen = renderer.project(renderer.targetPoint(model,move));
+    return {move, depth:screen.depth, distance:Math.hypot(point.x-screen.x,point.y-screen.y)};
+  }).filter(hit => hit.distance <= moveRadius).sort((a,b) => a.distance-b.distance || a.depth-b.depth);
+  if(moveHits.length){executeMove(moveHits[0].move);return}
   const pieceHit=renderer.pickPiece(point,model.pieces),cellHit=cellAt(point);
   if(pieceHit&&(!cellHit||pieceHit.distance<cellHit.distance))model.select(pieceHit.piece.id);else if(!toggleCellAt(cellHit,false))model.clearSelection();syncUI();
 }
@@ -221,7 +250,26 @@ canvas.addEventListener("pointerup",e=>{if(pointerStart&&!dragging)hitAt(point(e
 canvas.addEventListener("wheel",e=>{e.preventDefault();if(renderer.layerFocus){renderer.focusLayer=Math.max(0,Math.min(14,renderer.focusLayer-Math.sign(e.deltaY)));ui.depth.value=renderer.focusLayer;ui.depthOut.value=layerLabel();ui.layer.querySelector("b").textContent=`MB  LAYER FOCUS: ${layerLabel()}`;dirty=true;return}renderer.zoom=Math.max(.55,Math.min(2.5,renderer.zoom*Math.exp(-e.deltaY*.0015)));renderer.updateCamera();syncUI()},{passive:false});
 
 function toggleLayer(){renderer.layerFocus=!renderer.layerFocus;renderer.focusLayer=Math.max(0,Math.min(14,renderer.focusLayer));ui.layer.setAttribute("aria-pressed",String(renderer.layerFocus));ui.layer.querySelector("b").textContent=`MB  LAYER FOCUS: ${renderer.layerFocus?layerLabel():"OFF"}`;ui.depth.disabled=!renderer.layerFocus;ui.depth.value=renderer.focusLayer;ui.depthOut.value=layerLabel();dirty=true}
-for(const button of ui.planes)button.addEventListener("click",()=>setPlane(button.dataset.plane));ui.layer.addEventListener("click",toggleLayer);ui.depth.addEventListener("input",()=>{renderer.focusLayer=Number(ui.depth.value);ui.depthOut.value=layerLabel();ui.layer.querySelector("b").textContent=`MB  LAYER FOCUS: ${layerLabel()}`;dirty=true});
+for (const button of filterButtons) {
+  button.addEventListener("pointerdown", event => {
+    if (event.button !== 0) return;
+    button.setPointerCapture(event.pointerId);
+    holdMoveFilter(event.pointerId, button.dataset.moveFilter);
+  });
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    button.addEventListener(type, event => releaseMoveFilter(event.pointerId));
+  }
+  button.addEventListener("blur", () => releaseMoveFilter(button));
+  button.addEventListener("keydown", event => {
+    if (event.code !== "Space" && event.code !== "Enter") return;
+    event.preventDefault();
+    if (!event.repeat) holdMoveFilter(button, button.dataset.moveFilter);
+  });
+  button.addEventListener("keyup", event => {
+    if (event.code === "Space" || event.code === "Enter") releaseMoveFilter(button);
+  });
+}
+ui.layer.addEventListener("click",toggleLayer);ui.depth.addEventListener("input",()=>{renderer.focusLayer=Number(ui.depth.value);ui.depthOut.value=layerLabel();ui.layer.querySelector("b").textContent=`MB  LAYER FOCUS: ${layerLabel()}`;dirty=true});
 document.querySelector("#undo-button").addEventListener("click",undo);document.querySelector("#restart-button").addEventListener("click",reset);document.querySelector("#help-button").addEventListener("click",()=>ui.help.showModal());
 ui.mode.addEventListener("change",()=>setMatchMode(ui.mode.value));
 ui.mine.addEventListener("change",()=>{model.minesweeperEnabled=ui.mine.checked;reset()});
@@ -242,13 +290,19 @@ function setSplitModifier(held) {
   splitModifier = held;
   if (compoundSelected()) syncUI();
 }
-window.addEventListener("keyup",e=>{if(e.key==="Shift")setSplitModifier(false)});
-window.addEventListener("blur",()=>setSplitModifier(false));
+window.addEventListener("keyup",e=>{if(e.key==="Shift")setSplitModifier(false);releaseMoveFilter(e.code)});
+window.addEventListener("blur",()=>{setSplitModifier(false);heldMoveFilters.clear();syncMoveFilters()});
 window.addEventListener("keydown",e=>{
   if(ui.help.open){if(["h","Escape"].includes(e.key))ui.help.close();return}if(ui.multiplayer.open)return;const key=e.key.toLowerCase();if(ui.promotion.open){const promotion={q:Kind.QUEEN,r:Kind.ROOK,b:Kind.BISHOP,n:Kind.KNIGHT,t:Kind.TRISHOP}[key];if(promotion)document.querySelector(`[data-kind="${promotion}"]`).click();return}
   if(key==="shift"){setSplitModifier(true);return}
-  if(["1","2","3"," ","tab","q","e","u","r","h","m","arrowup","arrowdown"].includes(key))e.preventDefault();
-  if(key==="1")setPlane(Plane.XY);else if(key==="2")setPlane(Plane.XZ);else if(key==="3")setPlane(Plane.YZ);else if(key===" "){const p=[Plane.XY,Plane.XZ,Plane.YZ];setPlane(p[(p.indexOf(model.plane)+1)%3])}else if(key==="tab")cyclePiece(e.shiftKey);else if(key==="u")undo();else if(key==="r")reset();else if(key==="h")ui.help.showModal();else if(key==="m")toggleLayer();else if(key==="q"||key==="e"){renderer.yaw+=(key==="e"?1:-1)*Math.PI/2;renderer.updateCamera();syncUI()}else if(key==="arrowup"||key==="arrowdown"){renderer.heightOffset=Math.max(-7,Math.min(7,renderer.heightOffset+(key==="arrowdown"?1:-1)));renderer.updateCamera();syncUI()}else if(key==="escape"){model.clearSelection();syncUI()}
+  const filterKey = /^(?:Digit|Numpad)([1-4])$/.exec(e.code);
+  if (filterKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
+    e.preventDefault();
+    if (!e.repeat) holdMoveFilter(e.code, filtersByKey[Number(filterKey[1]) - 1]);
+    return;
+  }
+  if(["tab","q","e","u","r","h","m","arrowup","arrowdown"].includes(key))e.preventDefault();
+  if(key==="tab")cyclePiece(e.shiftKey);else if(key==="u")undo();else if(key==="r")reset();else if(key==="h")ui.help.showModal();else if(key==="m")toggleLayer();else if(key==="q"||key==="e"){renderer.yaw+=(key==="e"?1:-1)*Math.PI/2;renderer.updateCamera();syncUI()}else if(key==="arrowup"||key==="arrowdown"){renderer.heightOffset=Math.max(-7,Math.min(7,renderer.heightOffset+(key==="arrowdown"?1:-1)));renderer.updateCamera();syncUI()}else if(key==="escape"){model.clearSelection();syncUI()}
 });
 
 syncUI();

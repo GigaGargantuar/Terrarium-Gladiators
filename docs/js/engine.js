@@ -5,6 +5,7 @@ export const Kind = Object.freeze({
 });
 export const GeneralComponent = Object.freeze({ ORTHOGONAL: 1, PLANE_DIAGONAL: 2, SPACE_DIAGONAL: 4 });
 export const Plane = Object.freeze({ XY: "XY", XZ: "XZ", YZ: "YZ" });
+export const TRUE_3D = "3D";
 export const Outcome = Object.freeze({ SAFE: "Safe", CRATER: "CraterSurvived", EXCAVATION: "Excavation", FATAL: "Fatal" });
 
 export const v = (x, y, z) => ({ x, y, z });
@@ -20,6 +21,7 @@ const clonePiece = p => ({
 });
 const other = side => side === Side.WHITE ? Side.BLACK : Side.WHITE;
 const planes = [Plane.XY, Plane.XZ, Plane.YZ];
+const planeNormal = { [Plane.XY]: "z", [Plane.XZ]: "y", [Plane.YZ]: "x" };
 const generalCushioning = 3;
 const squashThreshold = 2;
 const generalPatterns = [
@@ -94,10 +96,11 @@ export class TerrariumModel {
 
   addGenerals(side, homeY) {
     const { ORTHOGONAL, PLANE_DIAGONAL, SPACE_DIAGONAL } = GeneralComponent;
-    const canopy = [ORTHOGONAL, ORTHOGONAL | PLANE_DIAGONAL, SPACE_DIAGONAL, ORTHOGONAL];
+    const all = ORTHOGONAL | PLANE_DIAGONAL | SPACE_DIAGONAL;
+    const canopy = [SPACE_DIAGONAL, PLANE_DIAGONAL, ORTHOGONAL, all, all, ORTHOGONAL, PLANE_DIAGONAL, SPACE_DIAGONAL];
     canopy.forEach((generalComponents, file) => {
       this.pieces.push({
-        id: this.nextId++, side, kind: Kind.GENERAL, position: v(file + 2, homeY, 10),
+        id: this.nextId++, side, kind: Kind.GENERAL, position: v(file, homeY, 10),
         generalComponents, hasMoved: false, promoted: false, pawnOrigin: false,
       });
     });
@@ -169,7 +172,7 @@ export class TerrariumModel {
     const piece = this.pieces.find(p => p.id === id);
     if (!piece || this.winner) return false;
     if (piece.side !== this.turn) { this.message = `It is ${this.turn}'s turn.`; return false; }
-    this.selectedId = id; this.message = `${piece.side} ${piece.kind} selected on ${this.plane}.`; return true;
+    this.selectedId = id; this.message = `${piece.side} ${piece.kind} selected.`; return true;
   }
   clearSelection() { this.selectedId = null; }
   toggleCellMark(cell,mineFlag){if(!this.minesweeperEnabled||!TerrariumModel.isInside(cell)||this.pieceAt(cell))return false;const encoded=key(cell),selected=mineFlag?this.mineFlags:this.safeMarks,other=mineFlag?this.safeMarks:this.mineFlags;other.delete(encoded);const enabled=!selected.has(encoded);if(enabled)selected.add(encoded);else selected.delete(encoded);this.message=enabled?`${TerrariumModel.cellName(cell)} marked ${mineFlag?"as a suspected mine":"safe to reveal"}. Marking is free.`:`Marker removed from ${TerrariumModel.cellName(cell)}.`;return true}
@@ -198,6 +201,44 @@ export class TerrariumModel {
     } else this.addPawnMoves(piece, result);
     const seen = new Set();
     return result.filter(target => { const k = key(target); if (seen.has(k)) return false; seen.add(k); return this.canTransportTower(piece, target); });
+  }
+
+  visibleMoves(filters = new Set(), split = false) {
+    const piece = this.selected;
+    if (!piece || this.winner || this.pendingPromotionPieceId != null) return [];
+
+    const all = filters.size === 0;
+    const only3D = filters.has(TRUE_3D);
+    const activePlanes = only3D ? [Plane.XY] : planes.filter(plane => all || filters.has(plane));
+    const moves = new Map();
+    const originalPlane = this.plane;
+    try {
+      const generalMoves = piece.kind === Kind.GENERAL ? this.legalMoves(piece, true, split) : null;
+      for (const plane of activePlanes) {
+        this.plane = plane;
+        for (const target of generalMoves ?? this.legalMoves(piece, true, split)) {
+          const { x, y, z } = sub(target, piece.position);
+          const true3D = x !== 0 && y !== 0 && z !== 0;
+          if (true3D && !all && !only3D) continue;
+          if (!true3D && (only3D || target[planeNormal[plane]] !== piece.position[planeNormal[plane]])) continue;
+          const destination = key(target);
+          if (!moves.has(destination)) moves.set(destination, { target, plane, true3D });
+        }
+      }
+    } finally {
+      this.plane = originalPlane;
+    }
+    return [...moves.values()];
+  }
+
+  previewMove({ target, plane }) {
+    const originalPlane = this.plane;
+    try {
+      this.plane = plane;
+      return this.predictOutcome(target);
+    } finally {
+      this.plane = originalPlane;
+    }
   }
 
   generalMoves(piece, split) {
@@ -617,8 +658,8 @@ export class TerrariumModel {
       .some(member => eq(member.destination, add(target, v(0, 0, 1))));
     return !stationary.length && (movingTower || fall >= 4) ? Outcome.FATAL : Outcome.CRATER;
   }
-  isExcavationTarget(p){return !!this.selected&&this.isSolid(p)&&this.canExcavate(this.selected,p);}
-  canExcavate(piece,target){if(piece.kind===Kind.GENERAL)return false;if(piece.kind!==Kind.PAWN)return target.z>=piece.position.z;return this.plane!==Plane.XY&&this.isWallLatched(piece.position)&&eq(target,add(piece.position,v(0,0,1)));}
+  isExcavationTarget(p, plane = this.plane){return !!this.selected&&this.isSolid(p)&&this.canExcavate(this.selected,p,plane);}
+  canExcavate(piece,target,plane=this.plane){if(piece.kind===Kind.GENERAL)return false;if(piece.kind!==Kind.PAWN)return target.z>=piece.position.z;return plane!==Plane.XY&&this.isWallLatched(piece.position)&&eq(target,add(piece.position,v(0,0,1)));}
   moveDestination(piece,target,excavating){if(!excavating)return{...target};if(piece.kind===Kind.KNIGHT||piece.kind===Kind.PAWN)return{...piece.position};if(piece.kind===Kind.KING)return{...target};return sub(target,this.stepToward(piece.position,target));}
   stepToward(from,to){return v(Math.sign(to.x-from.x),Math.sign(to.y-from.y),Math.sign(to.z-from.z));}
   planeAxes(plane){return plane===Plane.XY?[v(1,0,0),v(0,1,0)]:plane===Plane.XZ?[v(1,0,0),v(0,0,1)]:[v(0,1,0),v(0,0,1)];}

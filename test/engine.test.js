@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { TerrariumModel, Side, Kind, Plane, GeneralComponent, Outcome, v, chooseBotMove, prepareBotTurn } from "../docs/js/engine.js";
+import { TerrariumModel, Side, Kind, Plane, TRUE_3D, GeneralComponent, Outcome, v, chooseBotMove, prepareBotTurn } from "../docs/js/engine.js";
 
 const tacticalPiece = (id, side, kind, x, y, z = 0) =>
   ({ id, side, kind, position:{ x, y, z }, hasMoved:true });
@@ -22,15 +22,16 @@ function tacticalPosition(pieces, turn = Side.BLACK) {
 test("creates conventional armies with mirrored floating General defenses", () => {
   const game = new TerrariumModel();
   const { ORTHOGONAL, PLANE_DIAGONAL, SPACE_DIAGONAL } = GeneralComponent;
+  const compound = ORTHOGONAL | PLANE_DIAGONAL | SPACE_DIAGONAL;
   for (const [side, homeRank] of [[Side.WHITE, 0], [Side.BLACK, 7]]) {
     const army = game.pieces.filter(piece => piece.side === side);
     const conventional = army.filter(piece => piece.kind !== Kind.GENERAL);
     assert.equal(conventional.length, 16);
     assert.ok(conventional.every(piece => piece.position.z === 8));
     const canopy = army.filter(piece => piece.kind === Kind.GENERAL);
-    assert.deepEqual(canopy.map(piece => piece.position), [2, 3, 4, 5].map(file => v(file, homeRank, 10)));
+    assert.deepEqual(canopy.map(piece => piece.position), Array.from({ length: 8 }, (_, file) => v(file, homeRank, 10)));
     assert.deepEqual(canopy.map(piece => piece.generalComponents), [
-      ORTHOGONAL, ORTHOGONAL | PLANE_DIAGONAL, SPACE_DIAGONAL, ORTHOGONAL,
+      SPACE_DIAGONAL, PLANE_DIAGONAL, ORTHOGONAL, compound, compound, ORTHOGONAL, PLANE_DIAGONAL, SPACE_DIAGONAL,
     ]);
   }
   assert.equal(game.surfaceZ(3, 3), 7);
@@ -66,6 +67,71 @@ test("General components authorize exactly their one-cell directions on every pl
   game.select(piece.id);
   assert.equal(game.tryMove(v(3, 4, 7)), true);
   assert.equal(game.pieceAt(v(3, 4, 7)), piece, "the General floats after a move");
+});
+
+test("held movement filters show the union of planes or only true 3D, independently of the last move", () => {
+  const { ORTHOGONAL, PLANE_DIAGONAL, SPACE_DIAGONAL } = GeneralComponent;
+  const piece = general(1, Side.WHITE, ORTHOGONAL | PLANE_DIAGONAL | SPACE_DIAGONAL, 3, 3, 6);
+  const game = tacticalPosition([piece], Side.WHITE);
+  game.setPlane(Plane.XZ);
+  game.select(piece.id);
+  const message = game.message;
+
+  assert.equal(game.visibleMoves().length, 26);
+  const xy = game.visibleMoves(new Set([Plane.XY]));
+  assert.equal(xy.length, 8);
+  assert.ok(xy.every(move => move.target.z === 6 && move.plane === Plane.XY && !move.true3D));
+  const vertical = game.visibleMoves(new Set([Plane.XZ, Plane.YZ]));
+  assert.equal(vertical.length, 14, "shared vertical steps appear once");
+  for (const { target, plane, true3D } of vertical) {
+    assert.equal(plane === Plane.YZ ? target.x : target.y, 3);
+    assert.equal(true3D, false);
+  }
+  assert.equal(game.visibleMoves(new Set(Object.values(Plane))).length, 18);
+
+  const filters = new Set([Plane.XY, TRUE_3D]);
+  const space = game.visibleMoves(filters, true);
+  assert.equal(space.length, 8);
+  assert.ok(space.every(({ target, true3D }) => true3D && target.x !== 3 && target.y !== 3 && target.z !== 6));
+  assert.deepEqual([...filters], [Plane.XY, TRUE_3D]);
+  assert.equal(game.visibleMoves().length, 26);
+  assert.equal(game.plane, Plane.XZ);
+  assert.equal(game.message, message);
+  assert.equal(game.history.length, 0);
+
+  const [move] = space;
+  game.setPlane(move.plane);
+  assert.equal(game.tryMove(move.target, true), true);
+  assert.equal(game.pieceAt(move.target).generalComponents, SPACE_DIAGONAL);
+});
+
+test("visible moves preserve their execution planes for pawn excavation and upgraded knight jumps", () => {
+  const pawn = tacticalPiece(1, Side.WHITE, Kind.PAWN, 3, 3, 2);
+  const knight = { ...tacticalPiece(2, Side.WHITE, Kind.KNIGHT, 5, 5, 6), promoted: true };
+  const game = tacticalPosition([pawn, knight], Side.WHITE);
+  const digTarget = v(3, 3, 3);
+  game.setSolid(2, 3, 2, true);
+  game.setSolid(3, 3, 3, true);
+  game.select(pawn.id);
+  const visible = game.visibleMoves();
+  const verticalDig = visible.find(({ target }) => target.x === 3 && target.y === 3 && target.z === 3);
+  assert.equal(verticalDig.plane, Plane.XZ);
+  assert.ok(visible.some(move => move.plane === Plane.XY && move.target.y === 4));
+  assert.equal(game.isExcavationTarget(digTarget), false);
+  assert.equal(game.isExcavationTarget(digTarget, verticalDig.plane), true);
+  assert.equal(game.previewMove(verticalDig), Outcome.EXCAVATION);
+  assert.equal(game.plane, Plane.XY);
+  assert.equal(game.isSolid(digTarget), true);
+  assert.equal(game.visibleMoves(new Set([TRUE_3D])).length, 0);
+
+  game.select(knight.id);
+  const jumps = game.visibleMoves(new Set([TRUE_3D]));
+  assert.equal(jumps.length, 24);
+  for (const { target, true3D } of jumps) {
+    assert.ok(true3D);
+    assert.deepEqual([Math.abs(target.x - 5), Math.abs(target.y - 5), Math.abs(target.z - 6)].sort(), [1, 1, 2]);
+  }
+  assert.ok(game.visibleMoves(new Set([Plane.YZ])).every(move => move.target.x === 5));
 });
 
 test("merging and splitting Generals changes movement components and can be undone", () => {
