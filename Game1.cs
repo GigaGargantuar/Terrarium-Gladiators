@@ -260,7 +260,7 @@ public sealed class Game1 : Game
         if (mouse.LeftButton == ButtonState.Released && _oldMouse.LeftButton == ButtonState.Pressed)
         {
             if (_leftPressArmed && !_cameraDragging && !_showHelp && _preImpactTerrain is null)
-                HandleClick(mousePoint);
+                HandleClick(mousePoint, IsSplitting(keyboard));
             _leftPressArmed = false;
             _cameraDragging = false;
         }
@@ -439,7 +439,7 @@ public sealed class Game1 : Game
         var piecesBefore = _model.Pieces.Select(piece => piece.Clone()).ToList();
         _model.SetPlane(move.Plane);
         _model.Select(move.PieceId);
-        if (_model.TryMove(move.Target))
+        if (_model.TryMove(move.Target, move.Split))
         {
             if (_model.PendingPromotionPieceId is not null) _model.Promote(PieceKind.Queen);
             _positionVersion++;
@@ -457,7 +457,10 @@ public sealed class Game1 : Game
         _model.Select(own[current].Id);
     }
 
-    private void HandleClick(Point point)
+    private bool IsSplitting(KeyboardState keyboard) => TerrariumModel.CanSplit(_model.Selected) &&
+        (keyboard.IsKeyDown(Keys.LeftShift) || keyboard.IsKeyDown(Keys.RightShift));
+
+    private void HandleClick(Point point, bool split)
     {
         for (var i = 0; i < _modeButtons.Length; i++)
         {
@@ -498,12 +501,13 @@ public sealed class Game1 : Game
 
         if (_model.Selected is not null)
         {
-            var target = _model.LegalMoves()
+            var target = _model.LegalMoves(split: split)
                 .Select(move => (Move: move, Distance: Vector2.Distance(point.ToVector2(), _world.ProjectTarget(_model, move))))
                 .Where(candidate => candidate.Distance < 30f)
                 .OrderBy(candidate => candidate.Distance)
+                .Select(candidate => (Int3?)candidate.Move)
                 .FirstOrDefault();
-            if (target.Distance > 0 && target.Distance < 30f)
+            if (target is { } destination)
             {
                 var moving = _model.Selected!;
                 var movingId = moving.Id;
@@ -512,7 +516,7 @@ public sealed class Game1 : Game
                 var minesBefore = (bool[,,])_model.Mines.Clone();
                 var cluesBefore = new HashSet<Int3>(_model.RevealedClues);
                 var piecesBefore = _model.Pieces.Select(piece => piece.Clone()).ToList();
-                if (_model.TryMove(target.Move))
+                if (_model.TryMove(destination, split))
                 {
                     _positionVersion++;
                     StartTransition(movingId, from, terrainBefore, minesBefore, cluesBefore, piecesBefore);
@@ -553,6 +557,16 @@ public sealed class Game1 : Game
     private void StartTransition(int movingId, Int3 moveFrom, bool[,,] terrainBefore, bool[,,] minesBefore,
         HashSet<Int3> cluesBefore, List<ChessPiece> piecesBefore)
     {
+        var splitStep = _model.LastFalls.FirstOrDefault(fall => fall.StartsWithMove && fall.Kind == PieceKind.General);
+        if (splitStep is not null && _model.Pieces.FirstOrDefault(piece => piece.Id == movingId) is { } remaining)
+        {
+            var original = piecesBefore.First(piece => piece.Id == movingId);
+            piecesBefore.Add(new ChessPiece { Id = splitStep.PieceId, Side = original.Side, Kind = PieceKind.General,
+                Position = moveFrom, GeneralComponents = original.GeneralComponents ^ remaining.GeneralComponents });
+            original.GeneralComponents = remaining.GeneralComponents;
+            movingId = splitStep.PieceId;
+        }
+
         _falls.Clear();
         _terrainBreaks.Clear();
         _pieceRemovals.Clear();
@@ -562,6 +576,7 @@ public sealed class Game1 : Game
         _preImpactPieces = piecesBefore;
         _transitionElapsed = 0;
         var delays = new Dictionary<int, float>();
+        var impactEnds = new Dictionary<(int PieceId, Int3 Contact), float>();
 
         var firstFall = _model.LastFalls.FirstOrDefault(fall => fall.PieceId == movingId);
         var survivingMover = _model.Pieces.FirstOrDefault(piece => piece.Id == movingId);
@@ -585,9 +600,12 @@ public sealed class Game1 : Game
                 Math.Abs(fall.From.Y - fall.To.Y) + Math.Abs(fall.From.Z - fall.To.Z));
             var delay = fall.StartsWithMove ? delays.GetValueOrDefault(fall.PieceId)
                 : Math.Max(moveDuration, delays.GetValueOrDefault(fall.PieceId));
+            if (fall.AfterContact is { } contact)
+                delay = Math.Max(delay, impactEnds.GetValueOrDefault(contact));
             var duration = fall.StartsWithMove ? .20f + distance * .045f : .24f + distance * .07f;
             _falls.Add(new FallVisual { Fall = fall, Delay = delay, Duration = duration });
             delays[fall.PieceId] = delay + duration;
+            impactEnds[(fall.PieceId, fall.To)] = delay + duration;
         }
         _impactTime = Math.Max(.08f, _falls.Count == 0 ? .08f : _falls.Max(fall => fall.Delay + fall.Duration));
         var contactBreakCounts = new Dictionary<(int?, Int3), int>();
@@ -656,6 +674,7 @@ public sealed class Game1 : Game
         var finalIds = _model.Pieces.Select(piece => piece.Id).ToHashSet();
         foreach (var pieceId in _falls.Select(fall => fall.Fall.PieceId).Distinct().Where(pieceId => !finalIds.Contains(pieceId)))
         {
+            if (_pieceRemovals.Any(removal => removal.PieceId == pieceId && removal.Applied)) continue;
             var animation = ActiveFall(pieceId);
             if (animation is null) continue;
             var before = _preImpactPieces?.FirstOrDefault(piece => piece.Id == pieceId);
@@ -678,10 +697,11 @@ public sealed class Game1 : Game
         GraphicsDevice.Viewport = new Viewport(0, 0, WindowWidth, WindowHeight);
         GraphicsDevice.Clear(new Color(7, 11, 20));
         DrawBackdrop();
-        var legalMoves = _preImpactTerrain is null ? _model.LegalMoves() : Array.Empty<Int3>();
+        var split = IsSplitting(_oldKeyboard);
+        var legalMoves = _preImpactTerrain is null ? _model.LegalMoves(split: split) : Array.Empty<Int3>();
         _world.Draw(_model, _preImpactTerrain, _preImpactMines, _preImpactClues,
             RenderPieces(), legalMoves, _showBotMarks);
-        DrawInterface();
+        DrawInterface(split);
 
         GraphicsDevice.SetRenderTarget(null);
         GraphicsDevice.Clear(new Color(3, 6, 12));
@@ -760,7 +780,7 @@ public sealed class Game1 : Game
         _spriteBatch.End();
     }
 
-    private void DrawInterface()
+    private void DrawInterface(bool split)
     {
         _spriteBatch.Begin(samplerState: SamplerState.PointClamp);
         DrawWorldLabels();
@@ -777,9 +797,19 @@ public sealed class Game1 : Game
             ? $"{_model.Winner.Value.ToString().ToUpper()} WINS"
             : IsBotTurn ? $"{_model.Turn.ToString().ToUpper()} BOT THINKING" : $"{_model.Turn.ToString().ToUpper()} TO MOVE";
         DrawText(headline, new Vector2(1090, 148), sideColor, .78f);
-        DrawText(_model.Selected is null ? "No piece selected" : $"{_model.Selected.Kind}{(_model.Selected.Promoted ? " / TRUE 3D" : _model.Selected.PawnOrigin ? " / RETURN HOME" : "")}  ·  {TerrariumModel.CellName(_model.Selected.Position)}", new Vector2(1090, 183), new Color(139, 170, 173), .55f);
+        var selection = _model.Selected switch
+        {
+            null => "No piece selected",
+            { Kind: PieceKind.General } general =>
+                $"General {TerrariumModel.GeneralComponentId(general.GeneralComponents)}  ·  {TerrariumModel.CellName(general.Position)}",
+            var piece => $"{piece.Kind}{(piece.Promoted ? " / TRUE 3D" : piece.PawnOrigin ? " / RETURN HOME" : "")}  ·  {TerrariumModel.CellName(piece.Position)}"
+        };
+        DrawText(selection, new Vector2(1090, 183), new Color(139, 170, 173), .55f);
 
         DrawText("MOVEMENT PLANE", new Vector2(1090, 211), new Color(104, 137, 145), .48f);
+        if (TerrariumModel.CanSplit(_model.Selected))
+            DrawText(split ? "CHOOSE SPLIT DESTINATION" : "SHIFT-CLICK TO SPLIT", new Vector2(1221, 213),
+                split ? new Color(82, 241, 216) : new Color(129, 162, 167), .40f);
         for (var i = 0; i < 3; i++) DrawButton(_planeButtons[i], ((MovementPlane)i).ToString(), (int)_model.Plane == i, i + 1);
         DrawText("TEAL safe   ·   YELLOW crater/dig   ·   RED fatal", new Vector2(1090, 291), new Color(111, 145, 149), .39f);
 
@@ -848,12 +878,13 @@ public sealed class Game1 : Game
         _spriteBatch.Draw(_pixel, panel, new Color(16, 25, 39)); Border(panel, new Color(72, 224, 207), 2);
         DrawText("THE TERRARIUM IN TRUE 3D", new Vector2(350, 171), new Color(82, 241, 216), 1.05f);
         DrawText("The perspective camera starts at 45° with adjustable orbit, elevation, Z, and zoom.", new Vector2(350, 213), new Color(175, 192, 188), .56f);
-        DrawHelpStep(1, 350, 283, "SELECT", "Click a sculpted piece, then choose a highlighted 3D destination.");
-        DrawHelpStep(2, 350, 365, "MOVE THE CAMERA", "Drag X/Y to orbit, use Up / Down to shift Z, and scroll outside layer focus to zoom.");
-        DrawHelpStep(3, 350, 447, "ISOLATE DEPTH", "Middle-click, then scroll through adjacent two-layer windows. Other layers are hidden.");
-        DrawHelpStep(4, 350, 529, "CLIMB OR EXCAVATE", "Pawns hop vertically anywhere; YZ climbs and upward digging still use walls.");
-        DrawHelpStep(5, 350, 611, "USE GRAVITY", "Falling pieces accelerate, bounce, crush, or fade on fatal impact.");
-        DrawText("Press H / Esc to return", new Vector2(350, 720), new Color(233, 222, 194), .58f);
+        DrawHelpStep(1, 350, 267, "SELECT", "Click a sculpted piece, then choose a highlighted 3D destination.");
+        DrawHelpStep(2, 350, 340, "MOVE THE CAMERA", "Drag X/Y to orbit, use Up / Down to shift Z, and scroll outside layer focus to zoom.");
+        DrawHelpStep(3, 350, 413, "ISOLATE DEPTH", "Middle-click, then scroll through adjacent two-layer windows. Other layers are hidden.");
+        DrawHelpStep(4, 350, 486, "CLIMB OR EXCAVATE", "Pawns hop vertically anywhere; YZ climbs and upward digging still use walls.");
+        DrawHelpStep(5, 350, 559, "CUSHION IMPACT", "Floating Generals can sink on impact. Each absorbs three cells of fall damage.");
+        DrawHelpStep(6, 350, 632, "COMBINE GENERALS", "Move onto a disjoint ally to merge. Shift-click a move to split off its component.");
+        DrawText("Press H / Esc to return", new Vector2(350, 726), new Color(233, 222, 194), .58f);
     }
 
     private void DrawHelpStep(int number, int x, int y, string title, string body)

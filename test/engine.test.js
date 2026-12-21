@@ -1,9 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { TerrariumModel, Side, Kind, Plane, chooseBotMove, prepareBotTurn } from "../docs/js/engine.js";
+import { TerrariumModel, Side, Kind, Plane, GeneralComponent, Outcome, v, chooseBotMove, prepareBotTurn } from "../docs/js/engine.js";
 
 const tacticalPiece = (id, side, kind, x, y, z = 0) =>
   ({ id, side, kind, position:{ x, y, z }, hasMoved:true });
+
+const general = (id, side, components, x, y, z) =>
+  ({ ...tacticalPiece(id, side, Kind.GENERAL, x, y, z), generalComponents: components });
 
 function tacticalPosition(pieces, turn = Side.BLACK) {
   const game = new TerrariumModel(false);
@@ -16,12 +19,250 @@ function tacticalPosition(pieces, turn = Side.BLACK) {
   return game;
 }
 
-test("creates the desktop game's starting position", () => {
+test("creates conventional armies with mirrored floating General defenses", () => {
   const game = new TerrariumModel();
-  assert.equal(game.pieces.length, 32);
-  assert.equal(game.pieces.filter(piece => piece.side === Side.WHITE).length, 16);
+  const { ORTHOGONAL, PLANE_DIAGONAL, SPACE_DIAGONAL } = GeneralComponent;
+  for (const [side, homeRank] of [[Side.WHITE, 0], [Side.BLACK, 7]]) {
+    const army = game.pieces.filter(piece => piece.side === side);
+    const conventional = army.filter(piece => piece.kind !== Kind.GENERAL);
+    assert.equal(conventional.length, 16);
+    assert.ok(conventional.every(piece => piece.position.z === 8));
+    const canopy = army.filter(piece => piece.kind === Kind.GENERAL);
+    assert.deepEqual(canopy.map(piece => piece.position), [2, 3, 4, 5].map(file => v(file, homeRank, 10)));
+    assert.deepEqual(canopy.map(piece => piece.generalComponents), [
+      ORTHOGONAL, ORTHOGONAL | PLANE_DIAGONAL, SPACE_DIAGONAL, ORTHOGONAL,
+    ]);
+  }
   assert.equal(game.surfaceZ(3, 3), 7);
   assert.equal(game.turn, Side.WHITE);
+});
+
+test("General components authorize exactly their one-cell directions on every plane", () => {
+  const { ORTHOGONAL, PLANE_DIAGONAL, SPACE_DIAGONAL } = GeneralComponent;
+  const piece = general(1, Side.WHITE, ORTHOGONAL, 3, 3, 6);
+  const game = tacticalPosition([piece], Side.WHITE);
+  for (const [mask, counts] of [
+    [ORTHOGONAL, [6, 0, 0]],
+    [PLANE_DIAGONAL, [0, 12, 0]],
+    [SPACE_DIAGONAL, [0, 0, 8]],
+    [ORTHOGONAL | PLANE_DIAGONAL | SPACE_DIAGONAL, [6, 12, 8]],
+  ]) {
+    piece.generalComponents = mask;
+    for (const plane of Object.values(Plane)) {
+      game.setPlane(plane);
+      const moves = game.legalMoves(piece);
+      const actualCounts = [0, 0, 0];
+      for (const move of moves) {
+        const offsets = [Math.abs(move.x - 3), Math.abs(move.y - 3), Math.abs(move.z - 6)];
+        assert.ok(offsets.every(offset => offset <= 1));
+        actualCounts[offsets.reduce((sum, offset) => sum + offset, 0) - 1]++;
+      }
+      assert.deepEqual(actualCounts, counts);
+    }
+  }
+
+  game.setSolid(3, 3, 7, true);
+  assert.ok(!game.legalMoves(piece).some(move => move.x === 3 && move.y === 3 && move.z === 7));
+  game.select(piece.id);
+  assert.equal(game.tryMove(v(3, 4, 7)), true);
+  assert.equal(game.pieceAt(v(3, 4, 7)), piece, "the General floats after a move");
+});
+
+test("merging and splitting Generals changes movement components and can be undone", () => {
+  const { ORTHOGONAL, PLANE_DIAGONAL } = GeneralComponent;
+  const orthogonal = general(1, Side.WHITE, ORTHOGONAL, 3, 3, 6);
+  const diagonal = general(2, Side.WHITE, PLANE_DIAGONAL, 4, 3, 6);
+  const overlapping = general(3, Side.WHITE, PLANE_DIAGONAL, 4, 4, 6);
+  const opponent = general(4, Side.BLACK, ORTHOGONAL, 6, 7, 6);
+  const game = tacticalPosition([orthogonal, diagonal, overlapping, opponent], Side.WHITE);
+
+  game.select(orthogonal.id);
+  assert.equal(game.tryMove(v(4, 3, 6)), true);
+  assert.equal(game.turn, Side.BLACK);
+  assert.equal(game.pieceAt(v(4, 3, 6))?.id, orthogonal.id);
+  assert.equal(orthogonal.generalComponents, ORTHOGONAL | PLANE_DIAGONAL);
+  assert.ok(!game.pieces.includes(diagonal));
+  assert.ok(!game.legalMoves(orthogonal).some(move => move.x === 4 && move.y === 4 && move.z === 6));
+
+  game.select(opponent.id);
+  assert.equal(game.tryMove(v(7, 7, 6)), true);
+  game.select(orthogonal.id);
+  const splitId = game.nextId;
+  const splitTarget = v(4, 3, 7);
+  assert.equal(game.tryMove(v(5, 4, 7), true), false);
+  assert.equal(game.tryMove(splitTarget, true), true);
+  assert.equal(game.turn, Side.BLACK);
+  assert.equal(game.pieceAt(v(4, 3, 6))?.id, orthogonal.id);
+  assert.equal(game.pieceAt(v(4, 3, 6))?.generalComponents, PLANE_DIAGONAL);
+  assert.equal(game.pieceAt(splitTarget)?.id, splitId);
+  assert.equal(game.pieceAt(splitTarget)?.generalComponents, ORTHOGONAL);
+
+  assert.equal(game.undo(), true);
+  assert.equal(game.turn, Side.WHITE);
+  assert.equal(game.pieceAt(splitTarget), null);
+  assert.equal(game.pieceAt(v(4, 3, 6))?.generalComponents, ORTHOGONAL | PLANE_DIAGONAL);
+  assert.equal(game.nextId, splitId);
+  assert.equal(game.tryMove(splitTarget, true), true);
+  assert.equal(game.pieceAt(splitTarget)?.id, splitId);
+
+  assert.equal(game.undo(), true);
+  assert.equal(game.undo(), true);
+  assert.equal(game.undo(), true);
+  assert.equal(game.pieceAt(v(3, 3, 6))?.generalComponents, ORTHOGONAL);
+  assert.equal(game.pieceAt(v(4, 3, 6))?.generalComponents, PLANE_DIAGONAL);
+});
+
+test("a split component can capture or merge in the direction of its step", () => {
+  const { ORTHOGONAL, PLANE_DIAGONAL } = GeneralComponent;
+  const source = v(3, 3, 6);
+  const destination = v(3, 3, 7);
+  for (const occupant of [
+    tacticalPiece(2, Side.BLACK, Kind.ROOK, destination.x, destination.y, destination.z),
+    general(2, Side.WHITE, PLANE_DIAGONAL, destination.x, destination.y, destination.z),
+  ]) {
+    const compound = general(1, Side.WHITE, ORTHOGONAL | PLANE_DIAGONAL, source.x, source.y, source.z);
+    const game = tacticalPosition([compound, occupant], Side.WHITE);
+    game.select(compound.id);
+    assert.equal(game.tryMove(destination, true), true);
+    assert.equal(game.pieceAt(source)?.id, compound.id);
+    assert.equal(game.pieceAt(source)?.generalComponents, PLANE_DIAGONAL);
+    assert.equal(game.pieceAt(destination)?.generalComponents,
+      ORTHOGONAL | (occupant.generalComponents ?? 0));
+    assert.ok(!game.pieces.includes(occupant));
+  }
+});
+
+test("opening bishop and queen bombardments leave the back rank protected and give Black a vertical reply", () => {
+  for (const file of [2, 3, 5]) {
+    const game = new TerrariumModel();
+    const bomber = game.pieceAt(v(file, 0, 8));
+    const protectedPiece = game.pieceAt(v(file, 7, 8));
+    const defender = game.pieceAt(v(file, 7, 10));
+    game.setPlane(Plane.YZ);
+    game.select(bomber.id);
+    assert.equal(game.predictOutcome(v(file, 7, 15)), Outcome.SAFE);
+    assert.equal(game.tryMove(v(file, 7, 15)), true);
+    assert.equal(game.pieceAt(v(file, 7, 8))?.id, protectedPiece.id);
+    assert.deepEqual(defender.position, v(file, 7, 9));
+    assert.deepEqual(bomber.position, v(file, 7, 10));
+    assert.equal(game.surfaceZ(file, 7), 7);
+
+    game.setPlane(Plane.XY);
+    game.select(defender.id);
+    assert.equal(game.tryMove(v(file, 7, 10)), true);
+    assert.ok(!game.pieces.includes(bomber));
+    assert.equal(game.pieceAt(v(file, 7, 10))?.id, defender.id);
+  }
+});
+
+test("the General impact preview predicts craters without disclosing hidden mines", () => {
+  const attacker = tacticalPiece(1, Side.WHITE, Kind.ROOK, 2, 3, 12);
+  const guard = general(2, Side.BLACK, GeneralComponent.ORTHOGONAL, 3, 3, 6);
+  const game = tacticalPosition([attacker, guard], Side.WHITE);
+  game.minesweeperEnabled = true;
+  for (let z = 0; z <= 5; z++) game.setSolid(3, 3, z, true);
+  game.select(attacker.id);
+  const target = v(3, 3, 12);
+  assert.equal(game.predictOutcome(target), Outcome.CRATER);
+  game.mines[game.solidIndex(3, 3, 5)] = 1;
+  assert.equal(game.predictOutcome(target), Outcome.CRATER);
+  assert.equal(game.lastTerrainChanges.length, 0);
+  assert.equal(game.mineAt(3, 3, 5), true);
+});
+
+test("an open descent moves a floating General and leaves a long-falling attacker on top", () => {
+  const attacker = tacticalPiece(1, Side.WHITE, Kind.QUEEN, 3, 3, 15);
+  const guard = general(2, Side.BLACK, GeneralComponent.ORTHOGONAL, 3, 3, 8);
+  const game = tacticalPosition([attacker, guard]);
+  game.resolveGravity([]);
+
+  assert.deepEqual(guard.position, v(3, 3, 2));
+  assert.deepEqual(attacker.position, v(3, 3, 3));
+  assert.equal(game.pieces.length, 2);
+  assert.equal(game.lastTerrainChanges.length, 0);
+});
+
+test("a one-cell drop settles on the General without displacing it", () => {
+  const attacker = tacticalPiece(1, Side.WHITE, Kind.QUEEN, 3, 3, 8);
+  const guard = general(2, Side.BLACK, GeneralComponent.ORTHOGONAL, 3, 3, 6);
+  const game = tacticalPosition([attacker, guard]);
+  game.resolveGravity([]);
+
+  assert.deepEqual(guard.position, v(3, 3, 6));
+  assert.deepEqual(attacker.position, v(3, 3, 7));
+  assert.equal(game.pieces.length, 2);
+});
+
+test("a blocked General passes only residual impact to the piece below", () => {
+  for (const [fall, expectedSquash] of [[4, false], [5, true]]) {
+    const attacker = tacticalPiece(1, Side.WHITE, Kind.QUEEN, 3, 3, 7 + fall);
+    const guard = general(2, Side.BLACK, GeneralComponent.ORTHOGONAL, 3, 3, 6);
+    const receiver = tacticalPiece(3, Side.BLACK, Kind.BISHOP, 3, 3, 5);
+    const game = tacticalPosition([attacker, guard, receiver]);
+    for (let z = 0; z <= 4; z++) game.setSolid(3, 3, z, true);
+    game.resolveGravity([]);
+
+    assert.equal(game.pieces.includes(receiver), !expectedSquash);
+    assert.equal(game.solidAt(3, 3, 4), !expectedSquash);
+    assert.equal(game.lastPieceRemovals.some(removal => removal.pieceId === receiver.id), expectedSquash);
+    assert.equal(game.pieceAt(v(3, 3, guard.position.z + 1))?.id, attacker.id);
+    assert.ok(game.pieces.includes(guard));
+  }
+});
+
+test("terrain-backed Generals withstand four fall cells whether elementary or compound", () => {
+  const { ORTHOGONAL, PLANE_DIAGONAL, SPACE_DIAGONAL } = GeneralComponent;
+  for (const mask of [ORTHOGONAL, ORTHOGONAL | PLANE_DIAGONAL | SPACE_DIAGONAL]) {
+    for (const [fall, expectedSquash] of [[4, false], [5, true]]) {
+      const attacker = tacticalPiece(1, Side.WHITE, Kind.QUEEN, 3, 3, 7 + fall);
+      const guard = general(2, Side.BLACK, mask, 3, 3, 6);
+      const game = tacticalPosition([attacker, guard]);
+      for (let z = 0; z <= 5; z++) game.setSolid(3, 3, z, true);
+      game.resolveGravity([]);
+
+      assert.ok(game.pieces.includes(attacker));
+      assert.equal(game.pieces.includes(guard), !expectedSquash);
+      assert.equal(game.solidAt(3, 3, 5), !expectedSquash);
+      assert.equal(game.lastPieceRemovals.some(removal => removal.pieceId === guard.id), expectedSquash);
+    }
+  }
+});
+
+test("two stacked Generals cushion six cells before passing residual impact", () => {
+  for (const gap of [0, 1]) {
+    for (const [fall, expectedSquash] of [[7, false], [8, true]]) {
+      const attacker = tacticalPiece(1, Side.WHITE, Kind.QUEEN, 3, 3, 5 + gap + fall);
+      const lowerGuard = general(2, Side.BLACK, GeneralComponent.ORTHOGONAL, 3, 3, 3);
+      const upperGuard = general(3, Side.BLACK, GeneralComponent.SPACE_DIAGONAL, 3, 3, 4 + gap);
+      const receiver = tacticalPiece(4, Side.BLACK, Kind.BISHOP, 3, 3, 2);
+      const game = tacticalPosition([attacker, lowerGuard, upperGuard, receiver]);
+      game.setSolid(3, 3, 0, true);
+      game.setSolid(3, 3, 1, true);
+      game.resolveGravity([]);
+
+      assert.equal(game.pieces.includes(receiver), !expectedSquash);
+      assert.equal(game.pieceAt(v(3, 3, lowerGuard.position.z + 1))?.id, upperGuard.id);
+      assert.equal(game.pieceAt(v(3, 3, upperGuard.position.z + 1))?.id, attacker.id);
+    }
+  }
+});
+
+test("Generals move as platforms for ordinary pieces and float independently of other movers", () => {
+  const guard = general(1, Side.WHITE, GeneralComponent.ORTHOGONAL, 3, 3, 5);
+  const rider = tacticalPiece(2, Side.WHITE, Kind.BISHOP, 3, 3, 6);
+  const rookBelow = tacticalPiece(3, Side.BLACK, Kind.ROOK, 3, 3, 4);
+  const game = tacticalPosition([guard, rider, rookBelow]);
+  game.setSolid(3, 3, 3, true);
+  game.setSolid(4, 3, 3, true);
+  game.select(rookBelow.id);
+  assert.equal(game.tryMove(v(4, 3, 4)), true);
+  assert.deepEqual(guard.position, v(3, 3, 5));
+  assert.deepEqual(rider.position, v(3, 3, 6));
+
+  game.select(guard.id);
+  assert.equal(game.tryMove(v(2, 3, 5)), true);
+  assert.deepEqual(guard.position, v(2, 3, 5));
+  assert.deepEqual(rider.position, v(2, 3, 6));
 });
 
 test("a starting pawn has one- and two-square XY moves", () => {
@@ -66,12 +307,16 @@ test("castling is disallowed while in check or through an attacked cell", () => 
     [Kind.ROOK,5,0,4,"crossing cell from another movement plane"],
     [Kind.PAWN,4,1,0,"crossing cell attacked by a pawn"],
     [Kind.KNIGHT,3,1,0,"crossing cell attacked by a knight"],
+    [Kind.GENERAL,4,1,1,"crossing cell attacked on a space diagonal",GeneralComponent.SPACE_DIAGONAL],
   ];
-  for(const [kind,x,y,z,label] of attacks){
+  for(const [kind,x,y,z,label,components] of attacks){
     const king=tacticalPiece(1,Side.WHITE,Kind.KING,4,0);king.hasMoved=false;
     const rook=tacticalPiece(2,Side.WHITE,Kind.ROOK,7,0);rook.hasMoved=false;
+    const attacker = kind === Kind.GENERAL
+      ? general(4, Side.BLACK, components, x, y, z)
+      : tacticalPiece(4, Side.BLACK, kind, x, y, z);
     const game=tacticalPosition([
-      king,rook,tacticalPiece(3,Side.BLACK,Kind.KING,0,7),tacticalPiece(4,Side.BLACK,kind,x,y,z),
+      king,rook,tacticalPiece(3,Side.BLACK,Kind.KING,0,7),attacker,
     ],Side.WHITE);
     assert.equal(game.legalMoves(king).some(move=>move.x===6&&move.y===0&&move.z===0),false,label);
   }

@@ -8,7 +8,7 @@
   <title>Terrarium Gladiators</title>
   <link rel="icon" href="assets/icon.svg" type="image/svg+xml">
   <link rel="manifest" href="manifest.webmanifest">
-  <link rel="stylesheet" href="styles.css?v=p2p">
+  <link rel="stylesheet" href="styles.css?v=generals">
 </head>
 <body>
   <a class="skip-link" href="#board">Skip to the arena</a>
@@ -45,6 +45,7 @@
       <section class="turn-block">
         <h1 id="turn-label">WHITE TO MOVE</h1>
         <p id="selected-piece">No piece selected</p>
+        <button type="button" id="split-general" aria-pressed="false" title="Toggle split mode or hold Shift" hidden>Split General</button>
       </section>
 
       <section>
@@ -71,8 +72,9 @@
       <section class="protocol">
         <h2>ARENA PROTOCOL</h2>
         <div class="rule safe"><b>0–1 CELL DROP</b><span>Safe landing · pieces may stack</span></div>
-        <div class="rule fatal"><b>2+ CELL DROP</b><span>Impact crushes terrain or piece</span></div>
+        <div class="rule fatal"><b>2+ CELL DROP</b><span>Impact can crush terrain or a piece</span></div>
         <div class="rule impact"><b>4+ / TERRAIN</b><span>Fatal unless a piece breaks the fall</span></div>
+        <div class="rule safe"><b>FLOATING GENERAL</b><span>Absorbs 3 cells of impact</span></div>
       </section>
 
       <section class="camera-controls">
@@ -104,6 +106,8 @@
         <section><b>04</b><h3>Climb or excavate</h3><p>Pawns hop vertically anywhere; YZ climbs and upward digging still use walls.</p></section>
         <section><b>05</b><h3>Use gravity</h3><p>Falling pieces accelerate, bounce, crush, or fade on fatal impact.</p></section>
         <section><b>06</b><h3>Optional minefield</h3><p>Each scan returns only a mine total for its range-one pattern. Combine overlapping totals to deduce cells; the bot follows the same information rule.</p></section>
+        <section><b>07</b><h3>Command Generals</h3><p>Each active component grants a one-cell step. Read the mask in space-diagonal, plane-diagonal, orthogonal order. Move onto a friendly General with no shared components to merge. To split, hold Shift or select Split General, then choose the direction of the component to send.</p></section>
+        <section><b>08</b><h3>Defend from above</h3><p>Floating Generals give way under impact and absorb three cells of fall each. If an enemy lands directly above your orthogonal General, you can capture it on your next turn.</p></section>
       </div>
       <button class="primary-button" value="close">RETURN TO THE ARENA</button>
     </form>
@@ -159,6 +163,6 @@
     </div>
   </dialog>
 
-  <script type="module" src="js/app.js?v=p2p-fix-1"></script>
+  <script type="module" src="js/app.js?v=generals"></script>
 </body>
 </html>

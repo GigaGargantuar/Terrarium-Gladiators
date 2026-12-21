@@ -1,10 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Numerics;
 
 namespace TerrariumGladiators;
 
-public readonly record struct BotMove(int PieceId, MovementPlane Plane, Int3 Target);
+public readonly record struct BotMove(int PieceId, MovementPlane Plane, Int3 Target, bool Split = false);
 
 /// <summary>
 /// A deliberately small two-ply opponent. It considers every movement plane,
@@ -102,6 +103,7 @@ public sealed class TerrariumBot
             .ThenBy(analysis => analysis.Move.Target.X)
             .ThenBy(analysis => analysis.Move.Target.Y)
             .ThenBy(analysis => analysis.Move.Target.Z)
+            .ThenBy(analysis => analysis.Move.Split)
             .First().Move;
     }
 
@@ -235,7 +237,11 @@ public sealed class TerrariumBot
 
     private static int Material(TerrariumModel position, Side side) =>
         position.Pieces.Where(piece => piece.Side == side)
-            .Sum(piece => PieceValues[piece.Kind]);
+            .Sum(Value);
+
+    private static int Value(ChessPiece piece) => piece.Kind == PieceKind.General
+        ? 200 * BitOperations.PopCount((uint)piece.GeneralComponents)
+        : PieceValues[piece.Kind];
 
     private static int Evaluate(TerrariumModel position, Side botSide)
     {
@@ -246,7 +252,7 @@ public sealed class TerrariumBot
         foreach (var piece in position.Pieces)
         {
             var sign = piece.Side == botSide ? 1 : -1;
-            var material = PieceValues[piece.Kind];
+            var material = Value(piece);
 
             // Small positional terms break material ties: central pieces have
             // more plane options, and advanced pawns are closer to promotion.
@@ -269,8 +275,12 @@ public sealed class TerrariumBot
             position.SetPlane(plane);
             foreach (var piece in position.Pieces.Where(piece => piece.Side == side).ToList())
             {
+                if (piece.Kind == PieceKind.General && plane != MovementPlane.XY) continue;
                 moves.AddRange(position.LegalMoves(piece)
                     .Select(target => new BotMove(piece.Id, plane, target)));
+                if (TerrariumModel.CanSplit(piece))
+                    moves.AddRange(position.LegalMoves(piece, split: true)
+                        .Select(target => new BotMove(piece.Id, plane, target, Split: true)));
             }
         }
         return moves;
@@ -280,7 +290,7 @@ public sealed class TerrariumBot
     {
         var result = position.CloneForSimulation();
         result.SetPlane(move.Plane);
-        if (!result.Select(move.PieceId) || !result.TryMove(move.Target)) return null;
+        if (!result.Select(move.PieceId) || !result.TryMove(move.Target, move.Split)) return null;
         if (result.PendingPromotionPieceId is not null) result.Promote(PieceKind.Queen);
         return result;
     }

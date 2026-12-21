@@ -5,7 +5,9 @@ using System.Linq;
 namespace TerrariumGladiators;
 
 public enum Side { White, Black }
-public enum PieceKind { Pawn, Knight, Bishop, Rook, Queen, King, Trishop }
+public enum PieceKind { Pawn, Knight, Bishop, Rook, Queen, King, Trishop, General }
+[Flags]
+public enum GeneralComponent { None = 0, Orthogonal = 1, PlaneDiagonal = 2, SpaceDiagonal = 4 }
 public enum MovementPlane { XY, XZ, YZ }
 public enum MoveOutcome { Safe, CraterSurvived, Excavation, Fatal }
 
@@ -25,16 +27,17 @@ public sealed class ChessPiece
     public bool HasMoved { get; set; }
     public bool Promoted { get; set; }
     public bool PawnOrigin { get; set; }
+    public GeneralComponent GeneralComponents { get; set; }
 
     public ChessPiece Clone() => new()
     {
         Id = Id, Side = Side, Kind = Kind, Position = Position, HasMoved = HasMoved,
-        Promoted = Promoted, PawnOrigin = PawnOrigin
+        Promoted = Promoted, PawnOrigin = PawnOrigin, GeneralComponents = GeneralComponents
     };
 }
 
 public sealed record PieceFallEvent(int PieceId, Side Side, PieceKind Kind, Int3 From, Int3 To,
-    bool Perished, bool StartsWithMove = false);
+    bool Perished, bool StartsWithMove = false, (int PieceId, Int3 Contact)? AfterContact = null);
 public sealed record TerrainChangeEvent(Int3 Cell, bool Solid, int? PieceId, Int3 Contact);
 public sealed record PieceRemovalEvent(int PieceId, int? SourcePieceId, Int3 Contact);
 public sealed class ScanObservation
@@ -53,11 +56,20 @@ public sealed class ScanObservation
 
 public sealed class TerrariumModel
 {
+    private static readonly (Int3 Offset, GeneralComponent Component)[] GeneralSteps =
+        (from x in new[] { -1, 0, 1 }
+         from y in new[] { -1, 0, 1 }
+         from z in new[] { -1, 0, 1 }
+         let axes = Math.Abs(x) + Math.Abs(y) + Math.Abs(z)
+         where axes > 0
+         select (new Int3(x, y, z), (GeneralComponent)(1 << (axes - 1)))).ToArray();
+
     private sealed record TowerTransport(List<(ChessPiece Piece, Int3 Destination)> Members, int KnockedOff);
+    private sealed record PieceImpact(List<ChessPiece> Survivors, int BaseZ, ChessPiece? Crushed, int GeneralCount);
 
     private sealed record Snapshot(bool[,,] Solids, bool[,,] Mines, HashSet<Int3> RevealedClues, List<ScanObservation> ScanObservations, HashSet<Int3> CavernProtected, HashSet<Int3> DisturbedTerrain, List<ChessPiece> Pieces, Side Turn,
         MovementPlane Plane, Side? Winner, string Message, int? SelectedId,
-        int? EnPassantPawnId, Int3? EnPassantTarget, int? PendingPromotionPieceId);
+        int? EnPassantPawnId, Int3? EnPassantTarget, int? PendingPromotionPieceId, int NextId);
 
     private readonly Stack<Snapshot> _history = new();
     private int _nextId;
@@ -148,6 +160,8 @@ public sealed class TerrariumModel
         _nextId = 1;
         AddArmy(Side.White, 0, 1);
         AddArmy(Side.Black, 7, 6);
+        AddGenerals(Side.White, 0);
+        AddGenerals(Side.Black, 7);
         Turn = Side.White;
         Plane = MovementPlane.XY;
         Winner = null;
@@ -264,6 +278,20 @@ public sealed class TerrariumModel
         }
     }
 
+    private void AddGenerals(Side side, int homeY)
+    {
+        GeneralComponent[] canopy =
+        [
+            GeneralComponent.Orthogonal,
+            GeneralComponent.Orthogonal | GeneralComponent.PlaneDiagonal,
+            GeneralComponent.SpaceDiagonal,
+            GeneralComponent.Orthogonal
+        ];
+        for (var i = 0; i < canopy.Length; i++)
+            Pieces.Add(new ChessPiece { Id = _nextId++, Side = side, Kind = PieceKind.General,
+                Position = new Int3(i + 2, homeY, 10), GeneralComponents = canopy[i] });
+    }
+
     public void SetPlane(MovementPlane plane)
     {
         Plane = plane;
@@ -280,7 +308,9 @@ public sealed class TerrariumModel
             return false;
         }
         SelectedId = id;
-        Message = $"{piece.Side} {piece.Kind} selected on {Plane}.";
+        Message = piece.Kind == PieceKind.General
+            ? $"{piece.Side} General selected. Components {GeneralComponentId(piece.GeneralComponents)}."
+            : $"{piece.Side} {piece.Kind} selected on {Plane}.";
         return true;
     }
 
@@ -288,14 +318,31 @@ public sealed class TerrariumModel
 
     internal void SetMessage(string message) => Message = message;
 
-    public IReadOnlyList<Int3> LegalMoves(ChessPiece? piece = null) => LegalMoves(piece, true);
+    public IReadOnlyList<Int3> LegalMoves(ChessPiece? piece = null, bool split = false) =>
+        LegalMoves(piece, true, split);
 
-    private IReadOnlyList<Int3> LegalMoves(ChessPiece? piece, bool includeCastling)
+    private IReadOnlyList<Int3> LegalMoves(ChessPiece? piece, bool includeCastling, bool split)
     {
         piece ??= Selected;
         if (piece is null || Winner is not null) return Array.Empty<Int3>();
 
         var result = new List<Int3>();
+        if (split && !CanSplit(piece)) return result;
+        if (piece.Kind == PieceKind.General)
+        {
+            HashSet<int> carried = split ? [] : UpwardCarriedIds(piece);
+            foreach (var (offset, component) in GeneralSteps)
+            {
+                if (!piece.GeneralComponents.HasFlag(component)) continue;
+                var target = piece.Position + offset;
+                if (!IsInside(target) || IsSolid(target)) continue;
+                var occupant = PieceAt(target);
+                if (occupant is null || occupant.Side != piece.Side || carried.Contains(occupant.Id) ||
+                    CanMerge(split ? component : piece.GeneralComponents, occupant)) result.Add(target);
+            }
+            return split ? result : result.Where(target => CanTransportTower(piece, target)).ToList();
+        }
+
         var (a, b) = PlaneAxes(Plane);
         var tri = SpaceDiagonalDirections();
         switch (piece.Kind)
@@ -343,6 +390,19 @@ public sealed class TerrariumModel
         return result.Distinct().Where(target => CanTransportTower(piece, target)).ToList();
     }
 
+    public static bool CanSplit(ChessPiece? piece) => piece is { Kind: PieceKind.General } &&
+        piece.GeneralComponents is not (GeneralComponent.None or GeneralComponent.Orthogonal or
+            GeneralComponent.PlaneDiagonal or GeneralComponent.SpaceDiagonal);
+
+    private static bool CanMerge(GeneralComponent components, ChessPiece occupant) =>
+        components != GeneralComponent.None && occupant.Kind == PieceKind.General &&
+        (components & occupant.GeneralComponents) == GeneralComponent.None;
+
+    public static string GeneralComponentId(GeneralComponent components) =>
+        $"{(components.HasFlag(GeneralComponent.SpaceDiagonal) ? 1 : 0)}-" +
+        $"{(components.HasFlag(GeneralComponent.PlaneDiagonal) ? 1 : 0)}-" +
+        $"{(components.HasFlag(GeneralComponent.Orthogonal) ? 1 : 0)}";
+
     private static Int3[] SpaceDiagonalDirections() =>
         (from x in new[] { -1, 1 } from y in new[] { -1, 1 } from z in new[] { -1, 1 } select new Int3(x, y, z)).ToArray();
 
@@ -360,9 +420,9 @@ public sealed class TerrariumModel
     public IReadOnlyList<string> ScoutPatterns(ChessPiece? piece = null)
     {
         piece ??= Selected; if (piece is null) return Array.Empty<string>(); var result = new List<string>();
-        if (piece.Kind is PieceKind.Rook or PieceKind.Queen or PieceKind.King) result.Add("orthogonal");
-        if (piece.Kind is PieceKind.Bishop or PieceKind.Queen or PieceKind.King) result.Add("plane-diagonal");
-        if (piece.Kind == PieceKind.Trishop || piece.Promoted && piece.Kind is PieceKind.Rook or PieceKind.Bishop or PieceKind.Queen or PieceKind.King) result.Add("space-diagonal");
+        if (piece.Kind is PieceKind.Rook or PieceKind.Queen or PieceKind.King || piece.GeneralComponents.HasFlag(GeneralComponent.Orthogonal)) result.Add("orthogonal");
+        if (piece.Kind is PieceKind.Bishop or PieceKind.Queen or PieceKind.King || piece.GeneralComponents.HasFlag(GeneralComponent.PlaneDiagonal)) result.Add("plane-diagonal");
+        if (piece.Kind == PieceKind.Trishop || piece.Promoted && piece.Kind is PieceKind.Rook or PieceKind.Bishop or PieceKind.Queen or PieceKind.King || piece.GeneralComponents.HasFlag(GeneralComponent.SpaceDiagonal)) result.Add("space-diagonal");
         return result;
     }
 
@@ -484,7 +544,7 @@ public sealed class TerrariumModel
         for (var z = piece.Position.Z + 1; z < 16; z++)
         {
             var above = PieceAt(new Int3(piece.Position.X, piece.Position.Y, z));
-            if (above is null) break;
+            if (above is null || above.Kind == PieceKind.General) break;
             result.Add(above);
         }
         return result;
@@ -622,7 +682,8 @@ public sealed class TerrariumModel
             {
                 Plane = plane;
                 foreach (var opponent in Pieces.Where(piece => piece.Side != king.Side))
-                    if (LegalMoves(opponent, false).Contains(position)) return true;
+                    if (LegalMoves(opponent, false, false).Contains(position) ||
+                        CanSplit(opponent) && LegalMoves(opponent, false, true).Contains(position)) return true;
             }
             return false;
         }
@@ -676,13 +737,13 @@ public sealed class TerrariumModel
         }
     }
 
-    public bool TryMove(Int3 target)
+    public bool TryMove(Int3 target, bool split = false)
     {
         LastFalls.Clear();
         LastTerrainChanges.Clear();
         LastPieceRemovals.Clear();
         var piece = Selected;
-        if (piece is null || !LegalMoves(piece).Contains(target))
+        if (piece is null || PendingPromotionPieceId is not null || !LegalMoves(piece, split).Contains(target))
         {
             Message = "That cell is not reachable on the current plane.";
             return false;
@@ -691,6 +752,16 @@ public sealed class TerrariumModel
         PushHistory();
         var from = piece.Position;
         var events = new List<string>();
+        if (split)
+        {
+            var component = GeneralSteps.First(step => step.Offset == target - from).Component;
+            piece.GeneralComponents &= ~component;
+            piece = new ChessPiece { Id = _nextId++, Side = piece.Side, Kind = PieceKind.General,
+                Position = from, GeneralComponents = component };
+            Pieces.Add(piece);
+            events.Add($"Split off {GeneralComponentId(component)}.");
+        }
+
         var excavating = IsSolid(target);
         var destination = target;
         var previousEnPassantPawnId = EnPassantPawnId;
@@ -711,14 +782,22 @@ public sealed class TerrariumModel
         }
         else
         {
-            var carriedIds = UpwardCarriedIds(piece);
             var captured = PieceAt(target);
-            if (captured is not null && carriedIds.Contains(captured.Id)) captured = null;
+            if (captured is not null && !split && UpwardCarriedIds(piece).Contains(captured.Id)) captured = null;
             if (captured is null && piece.Kind == PieceKind.Pawn && previousEnPassantTarget == target &&
                 previousEnPassantPawnId is { } vulnerableId)
                 captured = Pieces.FirstOrDefault(candidate => candidate.Id == vulnerableId);
-            if (captured is not null)
+            if (captured is not null && captured.Side == piece.Side && CanMerge(piece.GeneralComponents, captured))
             {
+                piece.GeneralComponents |= captured.GeneralComponents;
+                Pieces.Remove(captured);
+                LastPieceRemovals.Add(new PieceRemovalEvent(captured.Id, piece.Id, target));
+                events.Add($"{piece.Side} Generals merged at {CellName(target)}.");
+            }
+            else if (captured is not null)
+            {
+                if (piece.Kind == PieceKind.General)
+                    LastPieceRemovals.Add(new PieceRemovalEvent(captured.Id, piece.Id, target));
                 DestroyPiece(captured, $"{piece.Kind} captured {captured.Kind}.");
                 events.Add(previousEnPassantTarget == target
                     ? $"En passant captured {captured.Side} {captured.Kind}."
@@ -726,7 +805,7 @@ public sealed class TerrariumModel
             }
         }
 
-        var transport = PlanTowerTransport(piece, destination);
+        var transport = split ? new TowerTransport([], 0) : PlanTowerTransport(piece, destination);
         var transportedCount = transport.Members.Count(move => move.Piece.Position != move.Destination);
         var movingIds = transport.Members.Select(move => move.Piece.Id).Append(piece.Id).ToHashSet();
         foreach (var (member, carriedTo) in transport.Members.Where(move => move.Piece.Position != move.Destination))
@@ -738,6 +817,8 @@ public sealed class TerrariumModel
         }
         piece.Position = destination;
         piece.HasMoved = true;
+        if (split)
+            LastFalls.Add(new PieceFallEvent(piece.Id, piece.Side, piece.Kind, from, destination, false, true));
         foreach (var (member, carriedTo) in transport.Members)
         {
             var carriedFrom = member.Position;
@@ -782,7 +863,7 @@ public sealed class TerrariumModel
             PendingPromotionPieceId = piece.Id;
             events.Add("Pawn reached the far rank — choose a promotion, then return it home to awaken true-3D movement.");
         }
-        foreach (var candidate in Pieces.Where(p => p.Kind != PieceKind.Pawn && !p.Promoted &&
+        foreach (var candidate in Pieces.Where(p => p.Kind is not (PieceKind.Pawn or PieceKind.General) && !p.Promoted &&
                      (p.PawnOrigin ? OnOwnHomeRank(p) : OnEnemyBackRank(p))))
         {
             candidate.Promoted = true;
@@ -791,10 +872,10 @@ public sealed class TerrariumModel
                 : $"{candidate.Side} {candidate.Kind} awakened its true-3D movement.");
         }
 
-        var moved = excavating
-            ? $"{piece.Side} {piece.Kind} excavated along {Plane}."
-            : $"{piece.Side} {piece.Kind}: {CellName(from)} → {CellName(target)} on {Plane}.";
-        Message = events.Count == 0 ? moved : moved + "  " + string.Join("  ", events);
+        var moved = excavating ? $"{piece.Side} {piece.Kind} excavated along {Plane}." :
+            $"{piece.Side} {piece.Kind}: {CellName(from)} → {CellName(target)}" +
+            (piece.Kind == PieceKind.General ? "." : $" on {Plane}.");
+        if (Winner is null) Message = events.Count == 0 ? moved : moved + "  " + string.Join("  ", events);
         return FinishMove(piece);
     }
 
@@ -877,7 +958,7 @@ public sealed class TerrariumModel
                     while (true)
                     {
                         var above = column.FirstOrDefault(p => p.Position.Z == nextZ);
-                        if (above is null) break;
+                        if (above is null || above.Kind == PieceKind.General) break;
                         tower.Add(above);
                         nextZ++;
                     }
@@ -902,6 +983,7 @@ public sealed class TerrariumModel
                         var impactPiece = supportZ >= 0 ? PieceAt(new Int3(x, y, supportZ)) : null;
                         var pieceBrokeFall = impactPiece is not null;
                         var impactBaseZ = Math.Max(0, supportZ);
+                        (int PieceId, Int3 Contact)? afterContact = null;
                         if (supportZ >= 0 && Solids[x, y, supportZ])
                         {
                             var contact = new Int3(x, y, supportZ);
@@ -929,45 +1011,37 @@ public sealed class TerrariumModel
                         }
                         else if (impactPiece is not null)
                         {
-                            // The impact travels through a stationary tower. Its top
-                            // remains the landing surface while its bottom member is
-                            // driven into the supporting terrain and squashed.
-                            var stationaryTower = new List<ChessPiece>();
-                            for (var scanZ = supportZ; scanZ >= 0; scanZ--)
+                            var impact = PlanPieceImpact(impactPiece, fall);
+                            var settledBaseZ = impact.BaseZ;
+                            if (impact.GeneralCount > 0)
                             {
-                                var member = PieceAt(new Int3(x, y, scanZ));
-                                if (member is null) break;
-                                stationaryTower.Insert(0, member);
+                                for (var t = 0; t < tower.Count; t++)
+                                    MoveImpactMember(tower[t], new Int3(x, y, landingZ + t), null);
+                                afterContact = (bottom.Id, new Int3(x, y, landingZ));
+                                events.Add($"{impact.GeneralCount} floating General(s) cushioned the impact.");
                             }
 
-                            var crushedBottom = stationaryTower[0];
-                            stationaryTower.RemoveAt(0);
-                            LastPieceRemovals.Add(new PieceRemovalEvent(crushedBottom.Id, bottom.Id, impactPiece.Position));
-                            DestroyPiece(crushedBottom, $"The bottom {crushedBottom.Kind} was squashed beneath its tower!");
-                            events.Add($"{crushedBottom.Side} {crushedBottom.Kind} at the tower base was squashed!");
-                            var craterZ = ExcavateCraterBelow(x, y, crushedBottom.Position.Z - 1, events, bottom.Id);
-                            var settledBaseZ = craterZ >= 0 ? craterZ : crushedBottom.Position.Z;
-                            if (craterZ >= 0)
+                            if (impact.Crushed is { } crushedBottom)
                             {
-                                environmentPieceId = bottom.Id;
-                                environmentContact = new Int3(x, y, craterZ);
-                                events.Add($"The squashed piece left a crater at {CellName(new Int3(x, y, craterZ))}!");
+                                var crushContact = impact.GeneralCount > 0
+                                    ? new Int3(x, y, settledBaseZ) : impactPiece.Position;
+                                LastPieceRemovals.Add(new PieceRemovalEvent(crushedBottom.Id, bottom.Id, crushContact));
+                                DestroyPiece(crushedBottom, $"The bottom {crushedBottom.Kind} was squashed beneath its tower!");
+                                events.Add($"{crushedBottom.Side} {crushedBottom.Kind} at the tower base was squashed!");
+                                var craterZ = ExcavateCraterBelow(x, y, settledBaseZ - 1, events, bottom.Id);
+                                if (craterZ >= 0)
+                                {
+                                    settledBaseZ = craterZ;
+                                    environmentPieceId = bottom.Id;
+                                    environmentContact = new Int3(x, y, craterZ);
+                                    events.Add($"The squashed piece left a crater at {CellName(new Int3(x, y, craterZ))}!");
+                                }
                             }
 
-                            // Shift the surviving stationary tower into the new base as
-                            // one compression event. It does not suffer a second impact.
-                            for (var standingIndex = 0; standingIndex < stationaryTower.Count; standingIndex++)
-                            {
-                                var member = stationaryTower[standingIndex];
-                                var from = member.Position;
-                                member.Position = new Int3(x, y, Math.Min(15, settledBaseZ + standingIndex));
-                                if (from != member.Position)
-                                    LastFalls.Add(new PieceFallEvent(member.Id, member.Side, member.Kind, from, member.Position, false));
-                            }
-
-                            // The falling piece (or falling stack) lands immediately on
-                            // top of the surviving stationary tower.
-                            impactBaseZ = settledBaseZ + stationaryTower.Count;
+                            for (var standingIndex = 0; standingIndex < impact.Survivors.Count; standingIndex++)
+                                MoveImpactMember(impact.Survivors[standingIndex],
+                                    new Int3(x, y, settledBaseZ + standingIndex), afterContact);
+                            impactBaseZ = settledBaseZ + impact.Survivors.Count;
                         }
 
                         // Towers always lose their bottom piece on a long drop. A lone piece
@@ -986,12 +1060,7 @@ public sealed class TerrariumModel
                         }
 
                         for (var t = 0; t < tower.Count; t++)
-                        {
-                            var from = tower[t].Position;
-                            tower[t].Position = new Int3(x, y, Math.Min(15, baseZ + t));
-                            LastFalls.Add(new PieceFallEvent(tower[t].Id, tower[t].Side, tower[t].Kind,
-                                from, tower[t].Position, false));
-                        }
+                            MoveImpactMember(tower[t], new Int3(x, y, baseZ + t), afterContact);
                     }
                     if (releasedPawnId is { } pawnId && tower.Any(member => member.Id == pawnId))
                         releasedPawnId = null;
@@ -1001,6 +1070,67 @@ public sealed class TerrariumModel
             }
             if (!changed || Winner is not null) break;
         }
+    }
+
+    private List<ChessPiece> StationaryTower(ChessPiece top)
+    {
+        var result = new List<ChessPiece>();
+        for (var z = top.Position.Z; z >= 0; z--)
+        {
+            if (PieceAt(top.Position with { Z = z }) is not { } member) break;
+            result.Insert(0, member);
+        }
+        return result;
+    }
+
+    private PieceImpact PlanPieceImpact(ChessPiece contact, int pressure)
+    {
+        const int cushioningPerGeneral = 3;
+        var supported = new List<ChessPiece>();
+        var generalCount = 0;
+        while (true)
+        {
+            var tower = StationaryTower(contact);
+            var lowestGeneral = tower.FindIndex(member => member.Kind == PieceKind.General);
+            if (lowestGeneral < 0)
+            {
+                supported.InsertRange(0, tower.Skip(1));
+                return new PieceImpact(supported, tower[0].Position.Z, tower[0], generalCount);
+            }
+
+            // The lowest General suspends all riders, including any other
+            // Generals in the same section. Each body cushions once.
+            var section = tower.GetRange(lowestGeneral, tower.Count - lowestGeneral);
+            supported.InsertRange(0, section);
+            var count = section.Count(member => member.Kind == PieceKind.General);
+            generalCount += count;
+            var bottom = section[0].Position;
+            var supportZ = FindSupportZ(bottom.X, bottom.Y, bottom.Z - 1);
+            var drop = Math.Min(pressure, bottom.Z - supportZ - 1);
+            if (drop == pressure || pressure - cushioningPerGeneral * count < 2)
+                return new PieceImpact(supported, bottom.Z - drop, null, generalCount);
+
+            // Once the gap closes, any remaining impact reaches the next
+            // stack. Terrain and the arena floor instead squash this General.
+            pressure -= cushioningPerGeneral * count;
+            if (supportZ >= 0 && PieceAt(bottom with { Z = supportZ }) is { } obstruction)
+            {
+                contact = obstruction;
+                continue;
+            }
+
+            supported.RemoveAt(0);
+            return new PieceImpact(supported, supportZ + 1, section[0], generalCount);
+        }
+    }
+
+    private void MoveImpactMember(ChessPiece member, Int3 destination, (int PieceId, Int3 Contact)? afterContact)
+    {
+        if (member.Position == destination || !Pieces.Contains(member)) return;
+        var from = member.Position;
+        member.Position = destination;
+        LastFalls.Add(new PieceFallEvent(member.Id, member.Side, member.Kind, from, destination, false,
+            AfterContact: afterContact));
     }
 
     private bool ResolveTerrainGravity(List<string> events, int? pieceId = null, Int3? contact = null)
@@ -1077,7 +1207,7 @@ public sealed class TerrariumModel
         if (p.Z <= 0) return true;
         var below = p with { Z = p.Z - 1 };
         var piece = PieceAt(p);
-        return IsSolid(below) || PieceAt(below) is not null ||
+        return piece?.Kind == PieceKind.General || IsSolid(below) || PieceAt(below) is not null ||
                (piece?.Kind == PieceKind.Pawn && piece.Id != releasedPawnId && IsWallLatched(p));
     }
 
@@ -1139,6 +1269,7 @@ public sealed class TerrariumModel
         EnPassantPawnId = snapshot.EnPassantPawnId;
         EnPassantTarget = snapshot.EnPassantTarget;
         PendingPromotionPieceId = snapshot.PendingPromotionPieceId;
+        _nextId = snapshot.NextId;
         LastFalls.Clear();
         LastTerrainChanges.Clear();
         LastPieceRemovals.Clear();
@@ -1148,7 +1279,7 @@ public sealed class TerrariumModel
     private void PushHistory() => _history.Push(new Snapshot((bool[,,])Solids.Clone(), (bool[,,])Mines.Clone(),
         new HashSet<Int3>(RevealedClues), ScanObservations.Select(observation => observation.Clone()).ToList(),
         new HashSet<Int3>(CavernProtected), new HashSet<Int3>(DisturbedTerrain), Pieces.Select(p => p.Clone()).ToList(), Turn, Plane, Winner, Message, SelectedId,
-        EnPassantPawnId, EnPassantTarget, PendingPromotionPieceId));
+        EnPassantPawnId, EnPassantTarget, PendingPromotionPieceId, _nextId));
 
     public ChessPiece? PieceAt(Int3 p) => Pieces.FirstOrDefault(piece => piece.Position == p);
     public bool IsSolid(Int3 p) => IsInside(p) && Solids[p.X, p.Y, p.Z];
@@ -1164,7 +1295,7 @@ public sealed class TerrariumModel
 
     public int PredictedFall(Int3 p)
     {
-        if (!IsInside(p)) return 0;
+        if (!IsInside(p) || Selected?.Kind == PieceKind.General) return 0;
         var support = FindSupportZ(p.X, p.Y, p.Z - 1, SelectedId);
         return Math.Max(0, p.Z - (support + 1));
     }
@@ -1173,6 +1304,7 @@ public sealed class TerrariumModel
     {
         if (IsExcavationTarget(target)) return MoveOutcome.Excavation;
         var moving = Selected;
+        if (moving?.Kind == PieceKind.General) return MoveOutcome.Safe;
         var releasesWallLatch = moving is { Kind: PieceKind.Pawn } && Plane != MovementPlane.XY &&
                                 target.X == moving.Position.X && target.Y == moving.Position.Y &&
                                 target.Z > moving.Position.Z;
@@ -1185,6 +1317,21 @@ public sealed class TerrariumModel
         // A 2–3 cell impact creates a crater but is survivable. At 4+ cells,
         // only another piece at the impact point can break the fall.
         var impactPiece = supportZ >= 0 ? PieceAt(new Int3(target.X, target.Y, supportZ)) : null;
+        if (moving is not null && impactPiece is not null &&
+            StationaryTower(impactPiece).Any(member => member.Kind == PieceKind.General))
+        {
+            // Use the impact resolver for cushioning previews. Hidden mines
+            // remain unknown until the player actually triggers or scouts them.
+            var simulation = CloneForSimulation();
+            simulation.Mines = new bool[8, 8, 16];
+            if (simulation.TryMove(target))
+            {
+                if (simulation.Pieces.All(piece => piece.Id != moving.Id)) return MoveOutcome.Fatal;
+                return simulation.LastTerrainChanges.Count > 0 || simulation.LastPieceRemovals.Count > 0
+                    ? MoveOutcome.CraterSurvived : MoveOutcome.Safe;
+            }
+        }
+
         var pieceBreaksFall = impactPiece is not null && impactPiece.Id != SelectedId;
         var movingTower = moving is not null &&
                           PlanTowerTransport(moving, target).Members.Any(move =>
@@ -1200,6 +1347,7 @@ public sealed class TerrariumModel
 
     private bool CanExcavate(ChessPiece piece, Int3 target)
     {
+        if (piece.Kind == PieceKind.General) return false;
         if (piece.Kind != PieceKind.Pawn) return target.Z >= piece.Position.Z;
         return Plane != MovementPlane.XY && IsWallLatched(piece.Position) &&
                target == piece.Position + new Int3(0, 0, 1);

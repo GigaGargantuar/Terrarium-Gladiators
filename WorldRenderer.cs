@@ -369,7 +369,7 @@ public sealed class WorldRenderer : IDisposable
     {
         if (model.Selected is not { } piece) return false;
         var delta = target - piece.Position;
-        return delta.X != 0 && delta.Y != 0 && delta.Z != 0;
+        return piece.Kind == PieceKind.General || delta.X != 0 && delta.Y != 0 && delta.Z != 0;
     }
 
     private void BuildClues(TerrariumModel model, bool[,,] solids, bool[,,] mines, IReadOnlySet<Int3> revealedClues)
@@ -487,6 +487,22 @@ public sealed class WorldRenderer : IDisposable
         {
             AddDisc(at + new Vector3(0, 0, .015f), .48f, 24, ApplyOpacity(new Color(78, 255, 224, 115), opacity), true);
             AddRing(at + new Vector3(0, 0, .021f), .49f, .035f, 28, ApplyOpacity(new Color(119, 255, 233), opacity), true);
+        }
+
+        if (p.Kind == PieceKind.General)
+        {
+            var rim = at + new Vector3(0, 0, .40f);
+            AddCone(rim, .32f, .17f, 16, body, transparent);
+            AddCone(rim, .32f, .25f, 16, dark, transparent, Matrix.CreateRotationX(MathF.PI));
+            AddRing(rim, .39f, .07f, 20, trim, transparent);
+            for (var i = 0; i < 3; i++)
+            {
+                var angle = i * MathHelper.TwoPi / 3f;
+                var component = (GeneralComponent)(1 << (2 - i));
+                var pip = rim + new Vector3(MathF.Cos(angle) * .19f, MathF.Sin(angle) * .19f, .12f);
+                AddSphere(pip, .075f, 8, 6, p.GeneralComponents.HasFlag(component) ? trim : dark, transparent);
+            }
+            return;
         }
 
         AddCylinder(at, .34f, .11f, 20, trim, transparent);

@@ -1,4 +1,4 @@
-import { Side, Kind, Plane, Outcome } from "./engine.js";
+import { Side, Kind, Plane, Outcome, GeneralComponent } from "./engine.js";
 
 const TAU = Math.PI * 2;
 const vec = (x=0,y=0,z=0)=>({x,y,z});
@@ -107,7 +107,7 @@ export class WorldRenderer {
     this.aspect=this.width/this.height;this.tanHalfFov=8.8/(distance*Math.max(.55,Math.min(2.5,this.zoom)));
   }
   project(p){const d=sub(p,this.camera),depth=dot(d,this.forward),x=dot(d,this.right)/(depth*this.tanHalfFov*this.aspect),y=dot(d,this.up)/(depth*this.tanHalfFov);return{x:(x*.5+.5)*this.width,y:(.5-y*.5)*this.height,depth}}
-  isTrue3DDestination(model,target){const piece=model.selected;if(!piece)return false;return target.x!==piece.position.x&&target.y!==piece.position.y&&target.z!==piece.position.z}
+  isTrue3DDestination(model,target){const piece=model.selected;if(!piece)return false;return piece.kind===Kind.GENERAL||target.x!==piece.position.x&&target.y!==piece.position.y&&target.z!==piece.position.z}
   targetPoint(model,target){const excavation=model.isExcavationTarget(target);return this.isTrue3DDestination(model,target)&&!excavation?vec(target.x,target.y,target.z+.49):this.moveGeometry(model,target,excavation).center}
   renderedSolid(solids,x,y,z){return this.solid(solids,x,y,z)&&(!this.layerFocus||z>=this.focusLayer&&z<=this.focusLayer+1)}
   cellFaceGeometry(cell,normal){const center=vec(cell.x,cell.y,cell.z+.5);let u,v;if(normal.x){u=vec(0,normal.x>0?1:-1,0);v=vec(0,0,1)}else if(normal.y){u=vec(normal.y>0?-1:1,0,0);v=vec(0,0,1)}else{u=vec(1,0,0);v=vec(0,normal.z>0?1:-1,0)}return{center:add(center,mul(normal,.5)),u,v,normal}}
@@ -163,6 +163,19 @@ export class WorldRenderer {
   buildPiece(mesh,rendered,selected){
     const p=rendered.piece,o=rendered.opacity,transparent=o<.98,body=alpha(p.side===Side.WHITE?color(235,225,199):color(35,41,55),o),trim=alpha(p.side===Side.WHITE?color(73,218,200):color(231,83,109),o),dark=alpha(p.side===Side.WHITE?color(154,158,146):color(12,16,24),o),at=rendered.position;
     if(selected){mesh.disc(add(at,vec(0,0,.015)),.48,24,alpha(color(78,255,224,115),o));mesh.ring(add(at,vec(0,0,.021)),.49,.035,28,alpha(color(119,255,233),o))}
+    if (p.kind === Kind.GENERAL) {
+      const belt = add(at,vec(0,0,.44));
+      mesh.cone(belt,.28,-.26,8,dark,transparent);
+      mesh.cylinder(belt,.33,.085,8,trim,transparent);
+      mesh.cone(add(belt,vec(0,0,.085)),.27,.27,8,body,transparent);
+      const components = [GeneralComponent.SPACE_DIAGONAL, GeneralComponent.PLANE_DIAGONAL, GeneralComponent.ORTHOGONAL];
+      for (const [index,component] of components.entries()) {
+        if (!(p.generalComponents & component)) continue;
+        const angle = TAU * index / components.length;
+        mesh.sphere(add(belt,vec(.25*Math.cos(angle),.25*Math.sin(angle),.16)),.073,8,6,trim,transparent);
+      }
+      return;
+    }
     mesh.cylinder(at,.34,.11,20,trim,transparent);mesh.cylinder(add(at,vec(0,0,.09)),.28,.10,20,body,transparent);mesh.cone(add(at,vec(0,0,.18)),.22,.42,20,dark,transparent);const crown=add(at,vec(0,0,.57));
     if(p.kind===Kind.PAWN)mesh.sphere(crown,.16,10,8,body,transparent);
     else if(p.kind===Kind.ROOK){mesh.cylinder(add(crown,vec(0,0,-.03)),.22,.26,12,body,transparent);for(let i=0;i<4;i++){const a=i*Math.PI/2;mesh.box(add(crown,vec(Math.cos(a)*.15,Math.sin(a)*.15,.17)),vec(.14,.14,.16),trim,transparent)}}

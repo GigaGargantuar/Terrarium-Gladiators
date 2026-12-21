@@ -3,6 +3,7 @@
 A local single-player isometric chess prototype built with MonoGame. The board is an
 8×8×16 play space: an 8×8×8 destructible cube occupies the lower half, and the
 standard chess position begins on its top face at Z8.
+Four floating Generals per side defend the center of each back rank.
 
 ## Browser / GitHub Pages edition
 
@@ -76,8 +77,8 @@ The game starts in borderless fullscreen at the desktop's current resolution.
 
 Move colors predict the landing result: teal is an ordinary safe move, yellow
 is a direct excavation or a survivable crater-producing impact, and red means
-the moving piece cannot survive the fall. A 4+ cell fall is yellow when another
-piece will break it; otherwise it is red.
+the moving piece cannot survive the fall. A General can turn a long drop into
+a safe landing.
 
 - `1`, `2`, `3`: switch between XY, XZ, and YZ movement planes
 - `Space`: cycle the movement plane
@@ -97,6 +98,8 @@ piece will break it; otherwise it is red.
   through Z14–Z15; every other terrain layer is hidden. Chess pieces remain
   fully visible on every layer, and legal destinations remain visible.
 - `Tab` / `Shift+Tab`: cycle through the current player's pieces
+- Hold `Shift` while choosing a compound General's destination to send one component.
+  The browser edition also has a **Split General** toggle.
 - `U`: undo
 - `R`: restart
 - `H`: rules overlay
@@ -106,6 +109,16 @@ piece will break it; otherwise it is red.
 ## Implemented rules
 
 - Standard pieces begin in the standard chess arrangement.
+- The trial canopy places Generals on C, D, E, and F of each home rank at Z10.
+  Their masks, in space-diagonal, plane-diagonal, orthogonal order, are
+  `0-0-1`, `0-1-1`, `1-0-0`, and `0-0-1`.
+- Generals float and can step one cell in each direction allowed by their mask,
+  across all movement planes. Terrain blocks them. Move into a friendly General
+  with no component in common to merge their masks. In split mode, the direction
+  selects the component that moves, captures, or merges. The other components
+  stay at the original cell. Both merging and splitting take a turn.
+- A General carries ordinary pieces when it moves. A General above another mover
+  floats in place. An orthogonal General can capture an enemy directly above it.
 - Rook, Bishop, Queen, King, and Knight movement rotates into the chosen plane.
 - Pawns move normally on XY. On either XZ or YZ, every pawn may hop straight up
   one cell without a wall latch; an unmoved pawn may hop two cells. On YZ, a
@@ -122,7 +135,8 @@ piece will break it; otherwise it is red.
   `(1,1,1)`-sliding Trishop; the bot chooses automatically. A pawn-origin piece
   must then return to its own home Y rank before its added true-3D movement
   awakens.
-- Any piece that reaches the enemy back rank awakens true-3D movement that is
+- A starting conventional piece other than a pawn awakens true-3D movement on
+  reaching the enemy back rank. That movement is
   always available regardless of the selected plane. Promoted Bishops, Rooks,
   and Queens add Trishop rays; Kings add one-step space diagonals; Knights add
   every `(1,1,2)` permutation to their ordinary `(0,1,2)` jumps.
@@ -152,8 +166,13 @@ piece will break it; otherwise it is red.
   Rooks, Bishops, and Queens stop one cell before the excavated cell; Knights
   excavate without moving; Kings enter the newly opened cell immediately.
 - Unsupported drops of one cell are safe and allow pieces to form towers.
-- A drop of two or more cells is an impact: the first terrain cell shatters or
-  the first piece is squashed.
+- A drop of two or more cells is an impact. Terrain shatters and ordinary pieces
+  can be squashed. A tower that contains Generals cushions the impact.
+- A cushioned impact pushes the Generals and their riders down by up to the fall
+  distance. Each General absorbs three cells of impact, regardless of its mask.
+  If an obstruction stops the descent, the residual impact can squash the piece
+  beneath the Generals or crush the lowest General against terrain. Surviving
+  attackers come to rest on the compressed stack.
 - If an impact punches through unsupported terrain, the destroyed cell becomes
   the start of a new fall segment. Distance and damage reset there, then apply
   normally to each later impact.
@@ -163,7 +182,7 @@ piece will break it; otherwise it is red.
   environment several times instead of committing all damage at the end.
 - A piece falling four or more cells also perishes unless another piece breaks
   its fall.
-- Moving a piece carries every contiguous piece above it as a tower. If that
+- Moving a piece carries the contiguous ordinary pieces above it as a tower. If that
   transported tower falls two or more cells onto terrain, its moved bottom
   piece is squashed by the pieces above it and the impact leaves a crater.
 - Pawns, Kings, Rooks, and Queens may move straight upward into cells currently
@@ -178,7 +197,7 @@ piece will break it; otherwise it is red.
   Knights jump and carry the tower upward from its base only until the first
   member whose destination intersects terrain. That member and the entire
   section above it stay behind and then obey gravity.
-- When a piece drops two or more cells onto a stationary tower, it lands on top
+- When a piece drops two or more cells onto a stationary tower of ordinary pieces, it lands on top
   of that tower. The stationary tower's bottom piece is squashed into a new
   crater, the falling tower survives, and the combined survivors compress into
   one stack.

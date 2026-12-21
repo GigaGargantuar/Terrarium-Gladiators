@@ -1,8 +1,9 @@
 export const Side = Object.freeze({ WHITE: "White", BLACK: "Black" });
 export const Kind = Object.freeze({
   PAWN: "Pawn", KNIGHT: "Knight", BISHOP: "Bishop",
-  ROOK: "Rook", QUEEN: "Queen", KING: "King", TRISHOP: "Trishop",
+  ROOK: "Rook", QUEEN: "Queen", KING: "King", TRISHOP: "Trishop", GENERAL: "General",
 });
+export const GeneralComponent = Object.freeze({ ORTHOGONAL: 1, PLANE_DIAGONAL: 2, SPACE_DIAGONAL: 4 });
 export const Plane = Object.freeze({ XY: "XY", XZ: "XZ", YZ: "YZ" });
 export const Outcome = Object.freeze({ SAFE: "Safe", CRATER: "CraterSurvived", EXCAVATION: "Excavation", FATAL: "Fatal" });
 
@@ -12,9 +13,25 @@ const sub = (a, b) => v(a.x - b.x, a.y - b.y, a.z - b.z);
 const mul = (a, n) => v(a.x * n, a.y * n, a.z * n);
 const eq = (a, b) => !!a && !!b && a.x === b.x && a.y === b.y && a.z === b.z;
 const key = p => `${p.x},${p.y},${p.z}`;
-const clonePiece = p => ({ id: p.id, side: p.side, kind: p.kind, position: { ...p.position }, hasMoved: p.hasMoved, promoted: !!p.promoted, pawnOrigin:!!p.pawnOrigin });
+const clonePiece = p => ({
+  id: p.id, side: p.side, kind: p.kind, position: { ...p.position }, hasMoved: p.hasMoved,
+  promoted: !!p.promoted, pawnOrigin: !!p.pawnOrigin,
+  ...(p.kind === Kind.GENERAL ? { generalComponents: p.generalComponents } : {}),
+});
 const other = side => side === Side.WHITE ? Side.BLACK : Side.WHITE;
 const planes = [Plane.XY, Plane.XZ, Plane.YZ];
+const generalCushioning = 3;
+const squashThreshold = 2;
+const generalPatterns = [
+  [GeneralComponent.ORTHOGONAL, "orthogonal"],
+  [GeneralComponent.PLANE_DIAGONAL, "plane-diagonal"],
+  [GeneralComponent.SPACE_DIAGONAL, "space-diagonal"],
+];
+
+function canMergeGenerals(mover, occupant, components = mover.generalComponents) {
+  return mover.kind === Kind.GENERAL && occupant?.kind === Kind.GENERAL
+    && mover.side === occupant.side && (components & occupant.generalComponents) === 0;
+}
 
 export class TerrariumModel {
   constructor(initialize = true, minesweeperEnabled = false) {
@@ -51,6 +68,8 @@ export class TerrariumModel {
     this.nextId = 1;
     this.addArmy(Side.WHITE, 0, 1);
     this.addArmy(Side.BLACK, 7, 6);
+    this.addGenerals(Side.WHITE, 0);
+    this.addGenerals(Side.BLACK, 7);
     this.turn = Side.WHITE;
     this.plane = Plane.XY;
     this.winner = null;
@@ -71,6 +90,17 @@ export class TerrariumModel {
       this.pieces.push({ id: this.nextId++, side, kind: back[x], position: v(x, homeY, 8), hasMoved: false, promoted:false, pawnOrigin:false });
       this.pieces.push({ id: this.nextId++, side, kind: Kind.PAWN, position: v(x, pawnY, 8), hasMoved: false, promoted:false, pawnOrigin:false });
     }
+  }
+
+  addGenerals(side, homeY) {
+    const { ORTHOGONAL, PLANE_DIAGONAL, SPACE_DIAGONAL } = GeneralComponent;
+    const canopy = [ORTHOGONAL, ORTHOGONAL | PLANE_DIAGONAL, SPACE_DIAGONAL, ORTHOGONAL];
+    canopy.forEach((generalComponents, file) => {
+      this.pieces.push({
+        id: this.nextId++, side, kind: Kind.GENERAL, position: v(file + 2, homeY, 10),
+        generalComponents, hasMoved: false, promoted: false, pawnOrigin: false,
+      });
+    });
   }
 
   static randomMineSeed(){let seed;if(globalThis.crypto?.getRandomValues){const value=new Uint32Array(1);globalThis.crypto.getRandomValues(value);seed=value[0]}else seed=(Date.now()^Math.floor(Math.random()*0x100000000))>>>0;if(seed===TerrariumModel.lastMineSeed)seed=(seed+1)>>>0;TerrariumModel.lastMineSeed=seed;return seed}
@@ -149,8 +179,10 @@ export class TerrariumModel {
   isSolid(p) { return TerrariumModel.isInside(p) && this.solidAt(p.x, p.y, p.z); }
   isEmpty(p) { return TerrariumModel.isInside(p) && !this.isSolid(p) && !this.pieceAt(p); }
 
-  legalMoves(piece = this.selected, includeCastling = true) {
+  legalMoves(piece = this.selected, includeCastling = true, split = false) {
     if (!piece || this.winner) return [];
+    if (piece.kind === Kind.GENERAL) return this.generalMoves(piece, split);
+    if (split) return [];
     const result = [];
     const [a, b] = this.planeAxes(this.plane);
     const tri=this.spaceDiagonalDirections();
@@ -168,12 +200,32 @@ export class TerrariumModel {
     return result.filter(target => { const k = key(target); if (seen.has(k)) return false; seen.add(k); return this.canTransportTower(piece, target); });
   }
 
+  generalMoves(piece, split) {
+    const carriedIds = split ? null : this.upwardCarriedIds(piece);
+    const moves = [];
+    for (const [mask, pattern] of generalPatterns) {
+      if (!(piece.generalComponents & mask) || (split && piece.generalComponents === mask)) continue;
+      for (const direction of this.scanDirections(piece, pattern)) {
+        const target = add(piece.position, direction);
+        if (!TerrariumModel.isInside(target) || this.isSolid(target)) continue;
+        const occupant = this.pieceAt(target);
+        const movingComponents = split ? mask : piece.generalComponents;
+        if (occupant && occupant.side === piece.side && !carriedIds?.has(occupant.id)
+          && !canMergeGenerals(piece, occupant, movingComponents)) continue;
+        if (split || this.canTransportTower(piece, target)) moves.push(target);
+      }
+    }
+    return moves;
+  }
+
   setMinesweeperEnabled(enabled,mineSeed=null){this.minesweeperEnabled=!!enabled;this.reset(mineSeed)}
 
   spaceDiagonalDirections(){const r=[];for(const x of [-1,1])for(const y of [-1,1])for(const z of [-1,1])r.push(v(x,y,z));return r}
   spaceKnightOffsets(){const r=[];for(let axis=0;axis<3;axis++)for(const two of [-2,2])for(const a of [-1,1])for(const b of [-1,1]){const q=[a,b];q.splice(axis,0,two);r.push(v(q[0],q[1],q[2]))}return r}
 
   scoutPatterns(piece=this.selected){if(!piece)return[];const patterns=[];
+    if(piece.kind===Kind.GENERAL)return generalPatterns
+      .filter(([mask])=>piece.generalComponents&mask).map(([,pattern])=>pattern);
     if([Kind.ROOK,Kind.QUEEN,Kind.KING].includes(piece.kind))patterns.push("orthogonal");
     if([Kind.BISHOP,Kind.QUEEN,Kind.KING].includes(piece.kind))patterns.push("plane-diagonal");
     if(piece.kind===Kind.TRISHOP||piece.promoted&&[Kind.ROOK,Kind.BISHOP,Kind.QUEEN,Kind.KING].includes(piece.kind))patterns.push("space-diagonal");
@@ -224,7 +276,11 @@ export class TerrariumModel {
 
   towerAbove(piece) {
     const result = [];
-    for (let z = piece.position.z + 1; z < 16; z++) { const above = this.pieceAt(v(piece.position.x,piece.position.y,z)); if (!above) break; result.push(above); }
+    for (let z = piece.position.z + 1; z < 16; z++) {
+      const above = this.pieceAt(v(piece.position.x, piece.position.y, z));
+      if (!above || above.kind === Kind.GENERAL) break;
+      result.push(above);
+    }
     return result;
   }
 
@@ -272,20 +328,51 @@ export class TerrariumModel {
     if(this.isKingAttackedAt(king,king.position))return;
     for(const direction of [-1,1]){const rookX=direction<0?0:7,rook=this.pieceAt(v(rookX,king.position.y,king.position.z));if(!rook||rook.kind!==Kind.ROOK||rook.side!==king.side||rook.hasMoved)continue;let clear=true;for(let x=king.position.x+direction;x!==rookX;x+=direction)if(!this.isEmpty(v(x,king.position.y,king.position.z))){clear=false;break;}const crossing=add(king.position,v(direction,0,0)),destination=add(king.position,v(direction*2,0,0));if(clear&&this.isEmpty(destination)&&!this.isKingAttackedAt(king,crossing)&&!this.isKingAttackedAt(king,destination))result.push(destination);}
   }
-  isKingAttackedAt(king,position){const originalPosition=king.position,originalPlane=this.plane;king.position=position;try{for(const plane of planes){this.plane=plane;for(const opponent of this.pieces)if(opponent.side!==king.side&&this.legalMoves(opponent,false).some(target=>eq(target,position)))return true}return false}finally{king.position=originalPosition;this.plane=originalPlane}}
+  isKingAttackedAt(king, position) {
+    const originalPosition = king.position, originalPlane = this.plane;
+    king.position = position;
+    try {
+      for (const plane of planes) {
+        this.plane = plane;
+        for (const opponent of this.pieces) {
+          if (opponent.side === king.side) continue;
+          if (this.legalMoves(opponent, false).some(target => eq(target, position))) return true;
+          if (opponent.kind === Kind.GENERAL && this.legalMoves(opponent, false, true).some(target => eq(target, position))) return true;
+        }
+      }
+      return false;
+    } finally {
+      king.position = originalPosition;
+      this.plane = originalPlane;
+    }
+  }
   addSliding(piece,result,directions){const carriedIds=this.upwardCarriedIds(piece);for(const direction of directions){for(let distance=1;distance<16;distance++){const target=add(piece.position,mul(direction,distance));if(!TerrariumModel.isInside(target))break;if(this.isSolid(target)){if(this.canExcavate(piece,target))result.push(target);break;}const occupant=this.pieceAt(target);if(!occupant||carriedIds.has(occupant.id)){result.push(target);continue;}if(occupant.side!==piece.side)result.push(target);break;}}}
   addStepping(piece,result,offsets){const carriedIds=this.upwardCarriedIds(piece);for(const offset of offsets){const target=add(piece.position,offset);if(!TerrariumModel.isInside(target))continue;if(this.isSolid(target)){if(this.canExcavate(piece,target))result.push(target);continue;}const occupant=this.pieceAt(target);if(!occupant||carriedIds.has(occupant.id)||occupant.side!==piece.side)result.push(target);}}
 
-  tryMove(target) {
-    this.lastFalls=[];this.lastTerrainChanges=[];this.lastPieceRemovals=[]; const piece=this.selected;
-    if(!piece||!this.legalMoves(piece).some(p=>eq(p,target))){this.message="That cell is not reachable on the current plane.";return false;}
+  tryMove(target, split = false) {
+    this.lastFalls=[];this.lastTerrainChanges=[];this.lastPieceRemovals=[]; let piece=this.selected;
+    if(!piece||this.pendingPromotionPieceId!=null||!this.legalMoves(piece,true,split).some(p=>eq(p,target))){this.message="That cell is not reachable.";return false;}
     this.pushHistory(); const from={...piece.position},events=[],excavating=this.isSolid(target);let destination={...target};
     const previousPawn=this.enPassantPawnId,previousTarget=this.enPassantTarget;this.enPassantPawnId=null;this.enPassantTarget=null;
+    if (split) piece = this.detachGeneral(piece, target);
     const releases=piece.kind===Kind.PAWN&&this.plane!==Plane.XY&&target.x===from.x&&target.y===from.y&&target.z>from.z&&!excavating;
     const castling=piece.kind===Kind.KING&&this.plane===Plane.XY&&target.y===from.y&&target.z===from.z&&Math.abs(target.x-from.x)===2;
     if(excavating){this.removeTerrain(target,events,piece.id);destination=this.moveDestination(piece,target,true);events.push(`${piece.kind} excavated ${TerrariumModel.cellName(target)}.`);if(!this.pieces.includes(piece)){this.message=events.join("  ");return this.finishMove()}}
-    else{const carriedIds=this.upwardCarriedIds(piece);let captured=this.pieceAt(target);if(captured&&carriedIds.has(captured.id))captured=null;if(!captured&&piece.kind===Kind.PAWN&&eq(previousTarget,target)&&previousPawn!=null)captured=this.pieces.find(p=>p.id===previousPawn);if(captured){this.destroyPiece(captured,`${piece.kind} captured ${captured.kind}.`);events.push(eq(previousTarget,target)?`En passant captured ${captured.side} ${captured.kind}.`:`Captured ${captured.side} ${captured.kind}.`);}}
-    const transport=this.planTowerTransport(piece,destination),transported=transport.members.filter(m=>!eq(m.piece.position,m.destination)).length,movingIds=new Set([piece.id,...transport.members.map(m=>m.piece.id)]);
+    else {
+      let captured = this.pieceAt(target);
+      if (captured && !split && this.upwardCarriedIds(piece).has(captured.id)) captured = null;
+      if (!captured && piece.kind === Kind.PAWN && eq(previousTarget, target) && previousPawn != null)
+        captured = this.pieces.find(p => p.id === previousPawn);
+      if (canMergeGenerals(piece, captured)) {
+        this.mergeGenerals(piece, captured);
+        events.push(`${piece.side} Generals merged.`);
+      } else if (captured) {
+        if (piece.kind === Kind.GENERAL) this.lastPieceRemovals.push({ pieceId: captured.id, sourcePieceId: piece.id, contact: { ...target } });
+        this.destroyPiece(captured, `${piece.kind} captured ${captured.kind}.`);
+        events.push(eq(previousTarget,target)?`En passant captured ${captured.side} ${captured.kind}.`:`Captured ${captured.side} ${captured.kind}.`);
+      }
+    }
+    const transport=split?{members:[],knockedOff:0}:this.planTowerTransport(piece,destination),transported=transport.members.filter(m=>!eq(m.piece.position,m.destination)).length,movingIds=new Set([piece.id,...transport.members.map(m=>m.piece.id)]);
     for(const move of transport.members.filter(m=>!eq(m.piece.position,m.destination))){const collided=this.pieceAt(move.destination);if(!collided||movingIds.has(collided.id)||collided.side===move.piece.side)continue;this.destroyPiece(collided,`${move.piece.kind} in the moving tower captured ${collided.kind}.`);events.push(`Carried ${move.piece.side} ${move.piece.kind} captured ${collided.side} ${collided.kind}.`)}
     piece.position=destination;piece.hasMoved=true;
     for(const member of transport.members){const carriedFrom={...member.piece.position};member.piece.position={...member.destination};if(eq(carriedFrom,member.destination))continue;member.piece.hasMoved=true;this.lastFalls.push({pieceId:member.piece.id,side:member.piece.side,kind:member.piece.kind,from:carriedFrom,to:{...member.destination},perished:false,startsWithMove:true});}
@@ -295,10 +382,32 @@ export class TerrariumModel {
     if(this.winner)return this.finishMove();
     this.resolveGravity(events,releases?piece.id:null);
     if(this.pieces.includes(piece)&&piece.kind===Kind.PAWN&&this.onEnemyBackRank(piece)){this.pendingPromotionPieceId=piece.id;events.push("Pawn reached the far rank — choose a promotion, then return it home to awaken true-3D movement.");}
-    for(const candidate of this.pieces)if(candidate.kind!==Kind.PAWN&&!candidate.promoted&&(candidate.pawnOrigin?this.onOwnHomeRank(candidate):this.onEnemyBackRank(candidate))){candidate.promoted=true;events.push(candidate.pawnOrigin?`${candidate.side} ${candidate.kind} returned home and awakened its true-3D movement.`:`${candidate.side} ${candidate.kind} awakened its true-3D movement.`)}
-    const moved=excavating?`${piece.side} ${piece.kind} excavated along ${this.plane}.`:`${piece.side} ${piece.kind}: ${TerrariumModel.cellName(from)} → ${TerrariumModel.cellName(target)} on ${this.plane}.`;
-    this.message=events.length?`${moved}  ${events.join("  ")}`:moved;return this.finishMove();
+    for(const candidate of this.pieces)if(candidate.kind!==Kind.PAWN&&candidate.kind!==Kind.GENERAL&&!candidate.promoted&&(candidate.pawnOrigin?this.onOwnHomeRank(candidate):this.onEnemyBackRank(candidate))){candidate.promoted=true;events.push(candidate.pawnOrigin?`${candidate.side} ${candidate.kind} returned home and awakened its true-3D movement.`:`${candidate.side} ${candidate.kind} awakened its true-3D movement.`)}
+    const plane = piece.kind === Kind.GENERAL ? "" : ` on ${this.plane}`;
+    const moved=excavating?`${piece.side} ${piece.kind} excavated along ${this.plane}.`:`${piece.side} ${piece.kind}${split?" split":""}: ${TerrariumModel.cellName(from)} → ${TerrariumModel.cellName(target)}${plane}.`;
+    if (!this.winner) this.message=events.length?`${moved}  ${events.join("  ")}`:moved;
+    return this.finishMove();
   }
+
+  detachGeneral(source, target) {
+    const delta = sub(target, source.position);
+    const axisCount = Math.abs(delta.x) + Math.abs(delta.y) + Math.abs(delta.z);
+    const generalComponents = generalPatterns[axisCount - 1][0];
+    source.generalComponents &= ~generalComponents;
+    const detached = {
+      ...clonePiece(source), id: this.nextId++,
+      generalComponents, hasMoved: true,
+    };
+    this.pieces.push(detached);
+    return detached;
+  }
+
+  mergeGenerals(piece, ally) {
+    piece.generalComponents |= ally.generalComponents;
+    this.lastPieceRemovals.push({ pieceId: ally.id, sourcePieceId: piece.id, contact: { ...ally.position } });
+    this.destroyPiece(ally, "");
+  }
+
   finishMove(){this.selectedId=null;if(!this.winner&&this.pendingPromotionPieceId==null)this.turn=other(this.turn);return true;}
   onEnemyBackRank(piece){return piece.side===Side.WHITE?piece.position.y===7:piece.position.y===0}
   onOwnHomeRank(piece){return piece.side===Side.WHITE?piece.position.y===0:piece.position.y===7}
@@ -311,48 +420,205 @@ export class TerrariumModel {
     events.push(`Mine detonated at ${TerrariumModel.cellName(p)}: ${casualties} piece(s) hit; terrain outside the dent was untouched.`)
   }
 
-  resolveGravity(events,releasedPawnId=null){
-    let environmentPieceId=null,environmentContact=null;
-    for(let pass=0;pass<256;pass++){
+  stationaryTower(x, y, topZ) {
+    const tower = [];
+    for (let z = topZ; z >= 0; z--) {
+      const member = this.pieceAt(v(x, y, z));
+      if (!member) break;
+      tower.unshift(member);
+    }
+    return tower;
+  }
+
+  planCushionedImpact(stationary, fall) {
+    let cushioned = [];
+    while (stationary.length) {
+      const lowestGeneral = stationary.findIndex(member => member.kind === Kind.GENERAL);
+      if (lowestGeneral < 0) {
+        return cushioned.length ? { cushioned, squashedTower: stationary } : null;
+      }
+
+      const section = stationary.slice(lowestGeneral);
+      cushioned = [...section, ...cushioned];
+      const { x, y, z } = section[0].position;
+      const supportZ = this.findSupportZ(x, y, z - 1);
+      const descent = Math.min(fall, z - supportZ - 1);
+      const bonus = section.filter(member => member.kind === Kind.GENERAL).length * generalCushioning;
+      const residual = fall - bonus;
+      if (descent === fall || residual < squashThreshold) {
+        return { cushioned, landingZ: z - descent, squashedTower: null };
+      }
+
+      // Pressure can reach a second cushioned section after closing the gap between them.
+      stationary = this.stationaryTower(x, y, supportZ);
+      if (!stationary.length) return { cushioned: [], squashedTower: cushioned, landingZ: supportZ + 1 };
+      fall = residual;
+    }
+    return null;
+  }
+
+  moveFallingStack(stack, landingZ, afterContact = null, fromBaseZ = null) {
+    stack.forEach((piece, index) => {
+      const { x, y } = piece.position;
+      const from = fromBaseZ == null ? { ...piece.position } : v(x, y, fromBaseZ + index);
+      const to = v(x, y, landingZ + index);
+      piece.position = to;
+      if (!eq(from, to)) this.recordFall(piece, from, to, afterContact);
+    });
+  }
+
+  recordFall(piece, from, to, afterContact = null) {
+    this.lastFalls.push({
+      pieceId: piece.id, side: piece.side, kind: piece.kind, from, to: { ...to }, perished: false,
+      ...(afterContact && { afterContact }),
+    });
+  }
+
+  resolvePieceImpact(tower, impactPiece, fall, events) {
+    const incoming = tower[0];
+    const contact = { ...impactPiece.position };
+    const { x, y, z } = contact;
+    const stationary = this.stationaryTower(x, y, z);
+    const plan = this.planCushionedImpact(stationary, fall);
+    const afterContact = plan ? { pieceId: incoming.id, contact } : null;
+    if (plan) {
+      tower.forEach((piece, index) => this.recordFall(piece, { ...piece.position }, v(x, y, z + 1 + index)));
+      events.push("Floating Generals cushioned the impact.");
+    }
+
+    const squashedTower = plan ? plan.squashedTower : stationary;
+    let crater = -1;
+    let landingZ = plan?.landingZ;
+    let survivors = plan?.cushioned ?? [];
+    if (squashedTower) {
+      const [crushed, ...remaining] = squashedTower;
+      this.lastPieceRemovals.push({ pieceId: crushed.id, sourcePieceId: incoming.id, contact });
+      this.destroyPiece(crushed, `The bottom ${crushed.kind} was squashed beneath its tower!`);
+      events.push(`${crushed.side} ${crushed.kind} at the tower base was squashed!`);
+      crater = this.excavateCraterBelow(x, y, crushed.position.z - 1, events, incoming.id);
+      landingZ = crater >= 0 ? crater : plan?.landingZ ?? crushed.position.z;
+      if (crater >= 0) events.push(`The squashed piece left a crater at ${TerrariumModel.cellName(v(x, y, crater))}!`);
+      survivors = [...remaining, ...survivors];
+    }
+
+    this.moveFallingStack(survivors, landingZ, afterContact);
+    this.moveFallingStack(tower, landingZ + survivors.length, afterContact, plan ? z + 1 : null);
+    return crater;
+  }
+
+  resolveGravity(events, releasedPawnId = null) {
+    let environmentPieceId = null, environmentContact = null;
+    for (let pass = 0; pass < 256; pass++) {
       // A falling piece is a projectile. After every collision, finish the
       // environment cascade it caused before tracing the projectile again.
-      let changed=this.resolveTerrainGravity(events,environmentPieceId,environmentContact);
-      if(changed)continue;environmentPieceId=null;environmentContact=null;
-      outer:for(let x=0;x<8&&!changed;x++)for(let y=0;y<8&&!changed;y++){
-        const column=this.pieces.filter(p=>p.position.x===x&&p.position.y===y).sort((a,b)=>a.position.z-b.position.z);
-        for(const bottom of column){if(bottom.position.z===0||this.hasSupport(bottom.position,releasedPawnId))continue;const tower=[bottom];let nextZ=bottom.position.z+1;while(true){const above=column.find(p=>p.position.z===nextZ);if(!above)break;tower.push(above);nextZ++;}
-          const supportZ=this.findSupportZ(x,y,bottom.position.z-1),landingZ=supportZ+1,fall=bottom.position.z-landingZ;if(fall<=0)continue;
-          if(fall===1){for(const member of tower){const from={...member.position};member.position={...member.position,z:member.position.z-1};this.lastFalls.push({pieceId:member.id,side:member.side,kind:member.kind,from,to:{...member.position},perished:false});}events.push(tower.length>1?"Tower settled safely by 1 cell.":"Piece settled safely by 1 cell.");}
-          else{const impactPiece=supportZ>=0?this.pieceAt(v(x,y,supportZ)):null,pieceBrokeFall=!!impactPiece;let impactBaseZ=Math.max(0,supportZ);
-            if(supportZ>=0&&this.solidAt(x,y,supportZ)){const contact=v(x,y,supportZ),mineContact=this.mineAt(contact.x,contact.y,contact.z);this.removeTerrain(contact,events,bottom.id,contact);environmentPieceId=bottom.id;environmentContact=contact;events.push(`Impact shattered cube ${TerrariumModel.cellName(contact)}!`);
-              if(mineContact){tower.forEach((member,index)=>{const from={...member.position},at=v(x,y,Math.min(15,contact.z+index));this.lastFalls.push({pieceId:member.id,side:member.side,kind:member.kind,from,to:at,perished:index<=1});if(index<=1)this.destroyPiece(member,`${member.kind} was destroyed by a mine during its fall.`);else member.position=at;});events.push(`The falling projectile struck a mine at ${TerrariumModel.cellName(contact)} and stopped at the blast.`);changed=true;break outer;}
+      if (this.resolveTerrainGravity(events, environmentPieceId, environmentContact)) continue;
+      environmentPieceId = null;
+      environmentContact = null;
+      let changed = false;
+      outer: for (let x = 0; x < 8; x++) for (let y = 0; y < 8; y++) {
+        const column = this.pieces.filter(p => p.position.x === x && p.position.y === y)
+          .sort((a, b) => a.position.z - b.position.z);
+        for (const bottom of column) {
+          if (this.hasSupport(bottom.position, releasedPawnId)) continue;
+          const tower = [bottom, ...this.towerAbove(bottom)];
+          const supportZ = this.findSupportZ(x, y, bottom.position.z - 1);
+          const landingZ = supportZ + 1;
+          const fall = bottom.position.z - landingZ;
+          if (fall <= 0) continue;
+
+          if (fall === 1) {
+            this.moveFallingStack(tower, landingZ);
+            events.push(tower.length > 1 ? "Tower settled safely by 1 cell." : "Piece settled safely by 1 cell.");
+          } else {
+            const contact = v(x, y, supportZ);
+            const impactPiece = this.pieceAt(contact);
+            if (impactPiece) {
+              const crater = this.resolvePieceImpact(tower, impactPiece, fall, events);
+              if (crater >= 0) {
+                environmentPieceId = bottom.id;
+                environmentContact = v(x, y, crater);
+              }
+            } else {
+              if (this.isSolid(contact)) {
+                const mineContact = this.mineAt(x, y, supportZ);
+                this.removeTerrain(contact, events, bottom.id, contact);
+                environmentPieceId = bottom.id;
+                environmentContact = contact;
+                events.push(`Impact shattered cube ${TerrariumModel.cellName(contact)}!`);
+                if (mineContact) {
+                  tower.forEach((member, index) => {
+                    const from = { ...member.position }, to = v(x, y, contact.z + index);
+                    const perished = index <= 1;
+                    this.lastFalls.push({ pieceId: member.id, side: member.side, kind: member.kind, from, to, perished });
+                    if (perished) this.destroyPiece(member, `${member.kind} was destroyed by a mine during its fall.`);
+                    else member.position = to;
+                  });
+                  events.push(`The falling projectile struck a mine at ${TerrariumModel.cellName(contact)} and stopped at the blast.`);
+                  changed = true;
+                  break outer;
+                }
+              }
+              const impactBaseZ = Math.max(0, supportZ);
+              if (tower.length > 1 || fall >= 4) {
+                const casualty = tower.shift();
+                this.lastFalls.push({
+                  pieceId: casualty.id, side: casualty.side, kind: casualty.kind, from: { ...casualty.position },
+                  to: v(x, y, impactBaseZ), perished: true,
+                });
+                this.destroyPiece(casualty, `${casualty.kind} perished in a ${fall}-cell fall.`);
+                events.push(tower.length ? "The tower's bottom piece perished." : `The falling piece perished after ${fall} cells.`);
+              }
+              this.moveFallingStack(tower, impactBaseZ);
             }
-            else if(impactPiece){const stationary=[];for(let scan=supportZ;scan>=0;scan--){const member=this.pieceAt(v(x,y,scan));if(!member)break;stationary.unshift(member);}const crushed=stationary.shift();this.lastPieceRemovals.push({pieceId:crushed.id,sourcePieceId:bottom.id,contact:{...impactPiece.position}});this.destroyPiece(crushed,`The bottom ${crushed.kind} was squashed beneath its tower!`);events.push(`${crushed.side} ${crushed.kind} at the tower base was squashed!`);const crater=this.excavateCraterBelow(x,y,crushed.position.z-1,events,bottom.id),settled=crater>=0?crater:crushed.position.z;if(crater>=0){environmentPieceId=bottom.id;environmentContact=v(x,y,crater);events.push(`The squashed piece left a crater at ${TerrariumModel.cellName(environmentContact)}!`)}stationary.forEach((member,i)=>{const from={...member.position};member.position=v(x,y,Math.min(15,settled+i));if(!eq(from,member.position))this.lastFalls.push({pieceId:member.id,side:member.side,kind:member.kind,from,to:{...member.position},perished:false});});impactBaseZ=settled+stationary.length;}
-            let baseZ=impactBaseZ;if(!pieceBrokeFall&&(tower.length>1||fall>=4)){const casualty=tower.shift();this.lastFalls.push({pieceId:casualty.id,side:casualty.side,kind:casualty.kind,from:{...casualty.position},to:v(x,y,baseZ),perished:true});this.destroyPiece(casualty,`${casualty.kind} perished in a ${fall}-cell fall.`);events.push(tower.length?"The tower's bottom piece perished.":`The falling piece perished after ${fall} cells.`);}
-            tower.forEach((member,i)=>{const from={...member.position};member.position=v(x,y,Math.min(15,baseZ+i));this.lastFalls.push({pieceId:member.id,side:member.side,kind:member.kind,from,to:{...member.position},perished:false});});
           }
-          if(releasedPawnId!=null&&tower.some(m=>m.id===releasedPawnId))releasedPawnId=null;changed=true;break outer;
+          if (releasedPawnId != null && tower.some(member => member.id === releasedPawnId)) releasedPawnId = null;
+          changed = true;
+          break outer;
         }
       }
-      if(!changed||this.winner)break;
+      if (!changed || this.winner) break;
     }
   }
 
   resolveTerrainGravity(events,pieceId=null,contact=null){for(let z=1;z<16;z++)for(let x=1;x<7;x++)for(let y=1;y<7;y++){let flat=true,supported=false;for(let dx=-1;dx<=1;dx++)for(let dy=-1;dy<=1;dy++){flat=flat&&this.solidAt(x+dx,y+dy,z);supported=supported||this.solidAt(x+dx,y+dy,z-1);}if(!flat||supported)continue;const center=v(x,y,z),eventContact=contact??center,protectedCavern=this.cavernProtected?.has(key(center)),nearDisturbance=[...(this.disturbedTerrain??[])].some(encoded=>{const[a,b,c]=encoded.split(",").map(Number);return Math.max(Math.abs(a-x),Math.abs(b-y),Math.abs(c-z))<=1});if(protectedCavern&&!nearDisturbance)continue;this.removeTerrain(center,events,pieceId,eventContact);let hitZ=-1,hitPiece=null;for(let scan=z-1;scan>=0;scan--){hitPiece=this.pieceAt(v(x,y,scan));if(hitPiece||this.solidAt(x,y,scan)){hitZ=scan;break;}}let landingZ;if(hitPiece){this.lastPieceRemovals.push({pieceId:hitPiece.id,sourcePieceId:pieceId,contact:{...eventContact}});this.destroyPiece(hitPiece,`${hitPiece.kind} was squashed by a falling cube cell.`);events.push(`Falling terrain squashed ${hitPiece.side} ${hitPiece.kind}!`);const crater=this.excavateCraterBelow(x,y,hitZ-1,events,pieceId);landingZ=crater>=0?crater:hitZ;if(crater>=0)events.push(`The crushed piece left a crater at ${TerrariumModel.cellName(v(x,y,crater))}!`);}else landingZ=Math.max(0,hitZ+1);this.setSolid(x,y,landingZ,true);this.lastTerrainChanges?.push({cell:v(x,y,landingZ),solid:true,pieceId,contact:{...eventContact}});events.push(`Unsupported 3×3 shelf collapsed: center cube fell ${z-landingZ} cell(s).`);return true;}return false;}
   excavateCraterBelow(x,y,startZ,events=[],pieceId=null){for(let z=startZ;z>=0;z--)if(this.solidAt(x,y,z)){this.removeTerrain(v(x,y,z),events,pieceId);return z;}return -1;}
-  hasSupport(p,releasedPawnId=null){if(p.z<=0)return true;const below={...p,z:p.z-1},piece=this.pieceAt(p);return this.isSolid(below)||!!this.pieceAt(below)||(piece?.kind===Kind.PAWN&&piece.id!==releasedPawnId&&this.isWallLatched(p));}
+  hasSupport(p,releasedPawnId=null){if(p.z<=0)return true;const below={...p,z:p.z-1},piece=this.pieceAt(p);return piece?.kind===Kind.GENERAL||this.isSolid(below)||!!this.pieceAt(below)||(piece?.kind===Kind.PAWN&&piece.id!==releasedPawnId&&this.isWallLatched(p));}
   canPawnRest(p){if(!TerrariumModel.isInside(p))return false;if(p.z===0)return true;const below={...p,z:p.z-1};return this.isSolid(below)||!!this.pieceAt(below)||this.isWallLatched(p);}
   isWallLatched(p){return [v(p.x+1,p.y,p.z),v(p.x-1,p.y,p.z),v(p.x,p.y+1,p.z),v(p.x,p.y-1,p.z)].some(n=>this.isSolid(n));}
   findSupportZ(x,y,startZ,excludedId=null){for(let z=startZ;z>=0;z--){if(this.solidAt(x,y,z))return z;const occupant=this.pieceAt(v(x,y,z));if(occupant&&occupant.id!==excludedId)return z;}return -1;}
   destroyPiece(piece,reason){this.pieces=this.pieces.filter(p=>p!==piece);if(piece.kind===Kind.KING){this.winner=other(piece.side);this.message=`${reason}  ${this.winner} wins!`;}}
 
-  pushHistory(){this.history.push({solids:this.solids.slice(),mines:this.mines?.slice(),revealedClues:[...(this.revealedClues??[])],scanObservations:(this.scanObservations??[]).map(observation=>({...observation,origin:{...observation.origin},cells:[...observation.cells]})),cavernProtected:[...(this.cavernProtected??[])],disturbedTerrain:[...(this.disturbedTerrain??[])],pieces:this.pieces.map(clonePiece),turn:this.turn,plane:this.plane,winner:this.winner,message:this.message,selectedId:this.selectedId,enPassantPawnId:this.enPassantPawnId,enPassantTarget:this.enPassantTarget&&{...this.enPassantTarget},pendingPromotionPieceId:this.pendingPromotionPieceId});}
-  undo(){const s=this.history.pop();if(!s)return false;this.solids=s.solids.slice();this.mines=s.mines?.slice()??new Uint8Array(8*8*16);this.revealedClues=new Set(s.revealedClues??[]);this.scanObservations=(s.scanObservations??[]).map(observation=>({...observation,origin:{...observation.origin},cells:[...observation.cells]}));this.cavernProtected=new Set(s.cavernProtected??[]);this.disturbedTerrain=new Set(s.disturbedTerrain??[]);this.pieces=s.pieces.map(clonePiece);this.turn=s.turn;this.plane=s.plane;this.winner=s.winner;this.message="Move undone.";this.selectedId=s.selectedId;this.enPassantPawnId=s.enPassantPawnId;this.enPassantTarget=s.enPassantTarget&&{...s.enPassantTarget};this.pendingPromotionPieceId=s.pendingPromotionPieceId;this.lastFalls=[];this.lastTerrainChanges=[];this.lastPieceRemovals=[];return true;}
+  pushHistory(){this.history.push({solids:this.solids.slice(),mines:this.mines?.slice(),revealedClues:[...(this.revealedClues??[])],scanObservations:(this.scanObservations??[]).map(observation=>({...observation,origin:{...observation.origin},cells:[...observation.cells]})),cavernProtected:[...(this.cavernProtected??[])],disturbedTerrain:[...(this.disturbedTerrain??[])],pieces:this.pieces.map(clonePiece),turn:this.turn,plane:this.plane,winner:this.winner,message:this.message,selectedId:this.selectedId,enPassantPawnId:this.enPassantPawnId,enPassantTarget:this.enPassantTarget&&{...this.enPassantTarget},pendingPromotionPieceId:this.pendingPromotionPieceId,nextId:this.nextId});}
+  undo(){const s=this.history.pop();if(!s)return false;this.solids=s.solids.slice();this.mines=s.mines?.slice()??new Uint8Array(8*8*16);this.revealedClues=new Set(s.revealedClues??[]);this.scanObservations=(s.scanObservations??[]).map(observation=>({...observation,origin:{...observation.origin},cells:[...observation.cells]}));this.cavernProtected=new Set(s.cavernProtected??[]);this.disturbedTerrain=new Set(s.disturbedTerrain??[]);this.pieces=s.pieces.map(clonePiece);this.turn=s.turn;this.plane=s.plane;this.winner=s.winner;this.message="Move undone.";this.selectedId=s.selectedId;this.enPassantPawnId=s.enPassantPawnId;this.enPassantTarget=s.enPassantTarget&&{...s.enPassantTarget};this.pendingPromotionPieceId=s.pendingPromotionPieceId;this.nextId=s.nextId;this.lastFalls=[];this.lastTerrainChanges=[];this.lastPieceRemovals=[];return true;}
   surfaceZ(x,y){for(let z=15;z>=0;z--)if(this.solidAt(x,y,z))return z;return -1;}
-  predictedFall(p){if(!TerrariumModel.isInside(p))return 0;const support=this.findSupportZ(p.x,p.y,p.z-1,this.selectedId);return Math.max(0,p.z-(support+1));}
-  predictOutcome(target){if(this.isExcavationTarget(target))return Outcome.EXCAVATION;const moving=this.selected,releases=moving?.kind===Kind.PAWN&&this.plane!==Plane.XY&&target.x===moving.position.x&&target.y===moving.position.y&&target.z>moving.position.z;if(moving?.kind===Kind.PAWN&&!releases&&this.canPawnRest(target))return Outcome.SAFE;const support=this.findSupportZ(target.x,target.y,target.z-1,this.selectedId),fall=Math.max(0,target.z-(support+1));if(fall<2)return Outcome.SAFE;const impact=support>=0?this.pieceAt(v(target.x,target.y,support)):null,pieceBreaks=impact&&impact.id!==this.selectedId,movingTower=moving&&this.planTowerTransport(moving,target).members.some(m=>eq(m.destination,add(target,v(0,0,1))));return !pieceBreaks&&(movingTower||fall>=4)?Outcome.FATAL:Outcome.CRATER;}
+  predictedFall(p){if(this.selected?.kind===Kind.GENERAL||!TerrariumModel.isInside(p))return 0;const support=this.findSupportZ(p.x,p.y,p.z-1,this.selectedId);return Math.max(0,p.z-(support+1));}
+
+  predictOutcome(target) {
+    if (this.isExcavationTarget(target)) return Outcome.EXCAVATION;
+    const moving = this.selected;
+    if (moving?.kind === Kind.GENERAL) return Outcome.SAFE;
+    const releases = moving?.kind === Kind.PAWN && this.plane !== Plane.XY
+      && target.x === moving.position.x && target.y === moving.position.y && target.z > moving.position.z;
+    if (moving?.kind === Kind.PAWN && !releases && this.canPawnRest(target)) return Outcome.SAFE;
+    const support = this.findSupportZ(target.x, target.y, target.z - 1, this.selectedId);
+    const fall = Math.max(0, target.z - (support + 1));
+    if (fall < squashThreshold) return Outcome.SAFE;
+
+    const stationary = this.stationaryTower(target.x, target.y, support);
+    if (moving && stationary.some(member => member.kind === Kind.GENERAL)) {
+      const preview = this.cloneForSimulation();
+      preview.mines.fill(0); // Move hints must not disclose hidden mines.
+      if (preview.tryMove(target)) {
+        if (!preview.pieces.some(piece => piece.id === moving.id)) return Outcome.FATAL;
+        return preview.lastTerrainChanges.length || preview.lastPieceRemovals.length ? Outcome.CRATER : Outcome.SAFE;
+      }
+    }
+    const movingTower = moving && this.planTowerTransport(moving, target).members
+      .some(member => eq(member.destination, add(target, v(0, 0, 1))));
+    return !stationary.length && (movingTower || fall >= 4) ? Outcome.FATAL : Outcome.CRATER;
+  }
   isExcavationTarget(p){return !!this.selected&&this.isSolid(p)&&this.canExcavate(this.selected,p);}
-  canExcavate(piece,target){if(piece.kind!==Kind.PAWN)return target.z>=piece.position.z;return this.plane!==Plane.XY&&this.isWallLatched(piece.position)&&eq(target,add(piece.position,v(0,0,1)));}
+  canExcavate(piece,target){if(piece.kind===Kind.GENERAL)return false;if(piece.kind!==Kind.PAWN)return target.z>=piece.position.z;return this.plane!==Plane.XY&&this.isWallLatched(piece.position)&&eq(target,add(piece.position,v(0,0,1)));}
   moveDestination(piece,target,excavating){if(!excavating)return{...target};if(piece.kind===Kind.KNIGHT||piece.kind===Kind.PAWN)return{...piece.position};if(piece.kind===Kind.KING)return{...target};return sub(target,this.stepToward(piece.position,target));}
   stepToward(from,to){return v(Math.sign(to.x-from.x),Math.sign(to.y-from.y),Math.sign(to.z-from.z));}
   planeAxes(plane){return plane===Plane.XY?[v(1,0,0),v(0,1,0)]:plane===Plane.XZ?[v(1,0,0),v(0,0,1)]:[v(0,1,0),v(0,0,1)];}
@@ -397,11 +663,37 @@ export function prepareBotTurn(position){
 }
 
 const pieceValues = {[Kind.PAWN]:100,[Kind.KNIGHT]:320,[Kind.BISHOP]:330,[Kind.TRISHOP]:360,[Kind.ROOK]:500,[Kind.QUEEN]:900,[Kind.KING]:20000};
-function material(position,side){return position.pieces.filter(p=>p.side===side).reduce((sum,p)=>sum+pieceValues[p.kind],0);}
+function pieceValue(piece) {
+  if (piece.kind !== Kind.GENERAL) return pieceValues[piece.kind];
+  return 200 * generalPatterns.filter(([mask]) => piece.generalComponents & mask).length;
+}
+function material(position,side){return position.pieces.filter(p=>p.side===side).reduce((sum,p)=>sum+pieceValue(p),0);}
 function preservationPenalty(root,position,botSide){const opponent=other(botSide),ownLoss=material(root,botSide)-material(position,botSide),opponentLoss=material(root,opponent)-material(position,opponent);return Math.max(0,ownLoss-opponentLoss)*3;}
-function evaluate(position, botSide){if(position.winner===botSide)return 1e6;if(position.winner===other(botSide))return-1e6;return position.pieces.reduce((score,p)=>{const sign=p.side===botSide?1:-1,center=14-Math.abs(p.position.x*2-7)-Math.abs(p.position.y*2-7),adv=p.kind===Kind.PAWN?(p.side===Side.WHITE?p.position.y:7-p.position.y):0;return score+sign*(pieceValues[p.kind]+(p.kind===Kind.KING?center:center*2)+adv*6);},0);}
-function generateMoves(position,side){const moves=[];for(const plane of planes){position.plane=plane;for(const piece of position.pieces.filter(p=>p.side===side))for(const target of position.legalMoves(piece))moves.push({pieceId:piece.id,plane,target});}return moves;}
-function applyMove(position,move){const result=position.cloneForSimulation();result.plane=move.plane;if(!result.select(move.pieceId)||!result.tryMove(move.target))return null;if(result.pendingPromotionPieceId!=null)result.promote(Kind.QUEEN);return result;}
+function evaluate(position, botSide){if(position.winner===botSide)return 1e6;if(position.winner===other(botSide))return-1e6;return position.pieces.reduce((score,p)=>{const sign=p.side===botSide?1:-1,center=14-Math.abs(p.position.x*2-7)-Math.abs(p.position.y*2-7),adv=p.kind===Kind.PAWN?(p.side===Side.WHITE?p.position.y:7-p.position.y):0;return score+sign*(pieceValue(p)+(p.kind===Kind.KING?center:center*2)+adv*6);},0);}
+function generateMoves(position, side) {
+  const moves = [];
+  const army = position.pieces.filter(piece => piece.side === side);
+  const destinations = new Map(army.map(piece => [piece.id, new Set()]));
+  for (const plane of planes) {
+    position.plane = plane;
+    for (const piece of army) {
+      if (piece.kind === Kind.GENERAL && plane !== Plane.XY) continue;
+      // A step or ray shared by two planes updates the position the same way.
+      const seen = destinations.get(piece.id);
+      for (const target of position.legalMoves(piece)) {
+        const destination = key(target);
+        if (seen.has(destination)) continue;
+        seen.add(destination);
+        moves.push({ pieceId: piece.id, plane, target });
+      }
+      if (piece.kind === Kind.GENERAL) {
+        for (const target of position.legalMoves(piece, true, true)) moves.push({ pieceId: piece.id, plane, target, split: true });
+      }
+    }
+  }
+  return moves;
+}
+function applyMove(position,move){const result=position.cloneForSimulation();result.plane=move.plane;if(!result.select(move.pieceId)||!result.tryMove(move.target,move.split))return null;if(result.pendingPromotionPieceId!=null)result.promote(Kind.QUEEN);return result;}
 
 export function chooseBotMove(position, replyLimit = 72){
   if(position.winner)return null;const root=position.cloneForBotSearch(),botSide=root.turn,opponent=other(botSide),moves=generateMoves(root,botSide),analyses=[];

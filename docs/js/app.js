@@ -1,4 +1,4 @@
-import { TerrariumModel, Side, Kind, Plane, prepareBotTurn } from "./engine.js";
+import { TerrariumModel, Side, Kind, Plane, GeneralComponent, prepareBotTurn } from "./engine.js";
 import { WorldRenderer } from "./webgl-renderer.js";
 import { PeerSession } from "./p2p.js";
 
@@ -6,6 +6,9 @@ const model=new TerrariumModel(),canvas=document.querySelector("#board"),rendere
 const ui={turn:document.querySelector("#turn-label"),message:document.querySelector("#message"),selected:document.querySelector("#selected-piece"),planes:[...document.querySelectorAll("[data-plane]")],mode:document.querySelector("#mode-select"),role:document.querySelector("#role-note"),mine:document.querySelector("#minesweeper-toggle"),botMarksRow:document.querySelector("#bot-marks-toggle-row"),botMarks:document.querySelector("#bot-marks-toggle"),scout:document.querySelector("#scout-controls"),scoutPattern:document.querySelector("#scout-pattern"),scoutButton:document.querySelector("#scout-button"),layer:document.querySelector("#layer-toggle"),depth:document.querySelector("#depth-slider"),depthOut:document.querySelector("#depth-output"),camera:document.querySelector("#camera-readout"),help:document.querySelector("#help-dialog"),promotion:document.querySelector("#promotion-dialog"),thinking:document.querySelector("#thinking"),deselect:document.querySelector(".deselect-note"),sidebar:document.querySelector(".sidebar"),networkTools:document.querySelector("#network-tools"),networkSummary:document.querySelector("#network-summary"),networkLeave:document.querySelector("#network-leave-button"),multiplayer:document.querySelector("#multiplayer-dialog"),multiplayerStatus:document.querySelector("#multiplayer-status"),multiplayerClose:document.querySelector("#multiplayer-close"),peerStart:document.querySelector("#peer-start"),hostStage:document.querySelector("#host-connection"),joinStage:document.querySelector("#join-connection"),hostButton:document.querySelector("#host-game-button"),joinButton:document.querySelector("#join-game-button"),inviteCode:document.querySelector("#peer-invite-code"),responseInput:document.querySelector("#peer-response-input"),hostInput:document.querySelector("#peer-host-input"),responseCode:document.querySelector("#peer-response-code"),copyInvite:document.querySelector("#copy-invite-button"),copyResponse:document.querySelector("#copy-response-button"),acceptResponse:document.querySelector("#accept-response-button"),createResponse:document.querySelector("#create-response-button"),multiplayerReturn:document.querySelector("#multiplayer-return-button"),undo:document.querySelector("#undo-button"),restart:document.querySelector("#restart-button")};
 let botWorker=null,botTimer=null,positionVersion=0,dirty=true,lastTime=performance.now(),pointerStart=null,pointerLast=null,dragging=false;
 const MatchMode=Object.freeze({PVP:"pvp",PVBOT:"pvbot",BOTVBOT:"botvbot",P2P:"p2p"});
+const P2P_PROTOCOL = 2;
+const splitButton = document.querySelector("#split-general");
+let splitGeneralId = null, splitModifier = false;
 let matchMode=MatchMode.PVBOT,falls=[],terrainBreaks=[],pieceRemovals=[],preImpactSolids=null,preImpactMines=null,preImpactClues=null,preImpactPieces=null,impactTime=0,transitionElapsed=0,pendingBot=false;
 let p2pPreviousMode=MatchMode.PVBOT,p2pLocalSide=null,p2pConnected=false,p2pPeerReady=false,p2pStatus="Choose whether to host or join.",p2pSequence=0,p2pSetupVersion=0,pendingPeerMessages=[];
 const peerSession=new PeerSession(handlePeerMessage,handlePeerState);
@@ -16,14 +19,25 @@ const isBotTurn=()=>matchMode===MatchMode.BOTVBOT||(matchMode===MatchMode.PVBOT&
 const isHumanTurn=()=>matchMode===MatchMode.P2P?p2pConnected&&p2pPeerReady&&model.turn===p2pLocalSide:!isBotTurn();
 const sideName=side=>side.toUpperCase();
 const layerLabel=()=>`Z${String(renderer.focusLayer).padStart(2,"0")}–${String(renderer.focusLayer+1).padStart(2,"0")}`;
+const compoundSelected = () => {
+  const piece = model.selected;
+  return piece?.kind === Kind.GENERAL && (piece.generalComponents & (piece.generalComponents - 1)) !== 0;
+};
+const splitMode = () => compoundSelected() && (splitModifier || splitGeneralId === model.selectedId);
+const componentId = mask => [GeneralComponent.SPACE_DIAGONAL, GeneralComponent.PLANE_DIAGONAL, GeneralComponent.ORTHOGONAL]
+  .map(component => Number((mask & component) !== 0)).join("-");
+const selectedMoves = () => model.legalMoves(model.selected, true, splitMode());
 
 function startBotWorker(){
   botWorker?.terminate();botWorker=new Worker(new URL("./bot-worker.js",import.meta.url),{type:"module"});
   botWorker.addEventListener("message",event=>{
     const {version,move}=event.data;if(version!==positionVersion||!isBotTurn())return;
     if(!move){model.message=`${sideName(model.turn)} bot has no legal move.`;ui.thinking.hidden=true;syncUI();return}
-    model.setPlane(move.plane);model.select(move.pieceId);const moving=model.selected,beforeSolids=model.solids.slice(),beforeMines=model.mines.slice(),beforeClues=new Set(model.revealedClues),beforePieces=clonePieces(model.pieces),from={...moving.position};
-    if(model.tryMove(move.target)){if(model.pendingPromotionPieceId!=null)model.promote(Kind.QUEEN);pendingBot=isBotTurn()&&!model.winner;startTransition(moving.id,from,beforeSolids,beforeMines,beforeClues,beforePieces)}
+    model.setPlane(move.plane);
+    if(model.select(move.pieceId) && playMove(move.target, !!move.split)){
+      if(model.pendingPromotionPieceId!=null)model.promote(Kind.QUEEN);
+      pendingBot=isBotTurn()&&!model.winner;
+    }
     ui.thinking.hidden=true;syncUI();
   });
   botWorker.addEventListener("error",()=>{if(isBotTurn()){model.message=`${sideName(model.turn)} bot search failed. Undo or restart to continue.`;ui.thinking.hidden=true;syncUI()}});
@@ -35,11 +49,16 @@ function startTransition(movingId,moveFrom,terrainBefore,minesBefore,cluesBefore
   const firstFall=model.lastFalls.find(f=>f.pieceId===movingId),survivor=model.pieces.find(p=>p.id===movingId),moveTo=firstFall?.from??survivor?.position??moveFrom;let moveDuration=0;
   if(!same(moveFrom,moveTo)){
     const travel=Math.abs(moveTo.x-moveFrom.x)+Math.abs(moveTo.y-moveFrom.y)+Math.abs(moveTo.z-moveFrom.z);moveDuration=.20+travel*.045;
-    const before=piecesBefore.find(p=>p.id===movingId);falls.push({fall:{pieceId:movingId,side:before.side,kind:before.kind,from:{...moveFrom},to:{...moveTo},perished:false},delay:0,duration:moveDuration,elapsed:0});delays.set(movingId,moveDuration);
+    const moving=piecesBefore.find(p=>p.id===movingId)??survivor??firstFall;
+    falls.push({fall:{pieceId:movingId,side:moving.side,kind:moving.kind,from:{...moveFrom},to:{...moveTo},perished:false},delay:0,duration:moveDuration,elapsed:0});delays.set(movingId,moveDuration);
   }
   for(const fall of model.lastFalls){
     const distance=Math.max(1,Math.abs(fall.from.x-fall.to.x)+Math.abs(fall.from.y-fall.to.y)+Math.abs(fall.from.z-fall.to.z));
-    const delay=fall.startsWithMove?(delays.get(fall.pieceId)||0):Math.max(moveDuration,delays.get(fall.pieceId)||0),duration=fall.startsWithMove ? .20+distance*.045 : .24+distance*.07;
+    const contact=fall.afterContact;
+    const arrival=contact&&falls.findLast(animation=>animation.fall.pieceId===contact.pieceId&&same(animation.fall.to,{...contact.contact,z:contact.contact.z+1}));
+    if(arrival)arrival.endsAtContact=true;
+    const delay=fall.startsWithMove?(delays.get(fall.pieceId)||0):Math.max(moveDuration,delays.get(fall.pieceId)||0,arrival?arrival.delay+arrival.duration:0);
+    const duration=fall.startsWithMove ? .20+distance*.045 : .24+distance*.07;
     falls.push({fall:{...fall,from:{...fall.from},to:{...fall.to}},delay,duration,elapsed:0});delays.set(fall.pieceId,delay+duration);
   }
   impactTime=Math.max(.08,falls.length?Math.max(...falls.map(f=>f.delay+f.duration)):.08);dirty=true;
@@ -52,11 +71,15 @@ function startTransition(movingId,moveFrom,terrainBefore,minesBefore,cluesBefore
 function transitionActive(){return preImpactSolids!==null}
 function progress(a){return Math.max(0,Math.min(1,(transitionElapsed-a.delay)/a.duration))}
 function activeFall(pieceId){const list=falls.filter(a=>a.fall.pieceId===pieceId).sort((a,b)=>a.delay-b.delay);return [...list].reverse().find(a=>transitionElapsed>=a.delay)||list[0]||null}
-function animatedPosition(a){const t=progress(a),q=t*t,p={x:lerp(a.fall.from.x,a.fall.to.x,q),y:lerp(a.fall.from.y,a.fall.to.y,q),z:lerp(a.fall.from.z,a.fall.to.z,q)};if(!a.fall.perished&&t>.78)p.z+=Math.sin((t-.78)/.22*Math.PI)*.16;return p}
+function animatedPosition(a){const t=progress(a),q=t*t,p={x:lerp(a.fall.from.x,a.fall.to.x,q),y:lerp(a.fall.from.y,a.fall.to.y,q),z:lerp(a.fall.from.z,a.fall.to.z,q)};if(!a.fall.perished&&!a.endsAtContact&&t>.78)p.z+=Math.sin((t-.78)/.22*Math.PI)*.16;return p}
 function renderPieces(){
   const result=[];
   for(const piece of model.pieces){const animation=activeFall(piece.id),before=preImpactPieces?.find(p=>p.id===piece.id),visual=before??piece;result.push({piece:visual,position:animation?animatedPosition(animation):{...piece.position},opacity:1})}
-  const finalIds=new Set(model.pieces.map(p=>p.id));for(const pieceId of new Set(falls.map(a=>a.fall.pieceId))){if(finalIds.has(pieceId))continue;const animation=activeFall(pieceId);if(!animation)continue;const f=animation.fall,before=preImpactPieces?.find(p=>p.id===pieceId),ghost={id:f.pieceId,side:f.side,kind:f.kind,position:{...f.to}},opacity=f.perished?1-Math.pow(progress(animation),3):1;result.push({piece:before??ghost,position:animatedPosition(animation),opacity})}
+  const finalIds=new Set(model.pieces.map(p=>p.id));
+  for(const pieceId of new Set(falls.map(a=>a.fall.pieceId))){
+    if(finalIds.has(pieceId)||pieceRemovals.some(removal=>removal.pieceId===pieceId&&removal.applied))continue;
+    const animation=activeFall(pieceId);if(!animation)continue;const f=animation.fall,before=preImpactPieces?.find(p=>p.id===pieceId),ghost={id:f.pieceId,side:f.side,kind:f.kind,position:{...f.to}},opacity=f.perished?1-Math.pow(progress(animation),3):1;result.push({piece:before??ghost,position:animatedPosition(animation),opacity});
+  }
   if(preImpactPieces){const animatedIds=new Set(falls.map(a=>a.fall.pieceId));for(const piece of preImpactPieces)if(!finalIds.has(piece.id)&&!animatedIds.has(piece.id))result.push({piece,position:{...piece.position},opacity:1})}
   return result;
 }
@@ -65,7 +88,12 @@ function updateTransition(dt){if(!transitionActive())return;transitionElapsed+=d
 
 function syncUI(){
   const botThinking=!ui.thinking.hidden,p2pWaiting=matchMode===MatchMode.P2P&&(!p2pConnected||!p2pPeerReady);ui.turn.textContent=model.winner?`${sideName(model.winner)} WINS`:p2pWaiting?"P2P NOT CONNECTED":botThinking?`${sideName(model.turn)} BOT THINKING`:`${sideName(model.turn)} TO MOVE`;ui.turn.classList.toggle("black",model.turn===Side.BLACK&&!model.winner);
-  ui.message.textContent=model.message;const piece=model.selected,promotionStatus=piece?.promoted?" ✦ TRUE 3D":piece?.pawnOrigin?" ↩ RETURN HOME":"";ui.selected.textContent=piece?`${piece.kind}${promotionStatus}  ·  ${TerrariumModel.cellName(piece.position)}`:"No piece selected";
+  ui.message.textContent=model.message;const piece=model.selected,promotionStatus=piece?.promoted?" ✦ TRUE 3D":piece?.pawnOrigin?" ↩ RETURN HOME":"";
+  const pieceLabel=piece?.kind===Kind.GENERAL?`General ${componentId(piece.generalComponents)}`:`${piece?.kind}${promotionStatus}`;
+  ui.selected.textContent=piece?`${pieceLabel}  ·  ${TerrariumModel.cellName(piece.position)}`:"No piece selected";
+  if (splitGeneralId !== model.selectedId) splitGeneralId = null;
+  splitButton.hidden = !compoundSelected() || !isHumanTurn() || transitionActive();
+  splitButton.setAttribute("aria-pressed", String(splitMode()));
   ui.thinking.innerHTML=`<i></i> ${sideName(model.turn)} BOT THINKING`;
   ui.role.textContent=matchMode===MatchMode.P2P?(p2pPeerReady?`Direct P2P · You are ${sideName(p2pLocalSide)}`:`P2P multiplayer · ${p2pStatus}`):matchMode===MatchMode.PVP?"Same-device PvP · pass control each turn":matchMode===MatchMode.BOTVBOT?"Bot vs Bot · spectator mode":"You are White · Black is the bot";
   ui.deselect.textContent=matchMode===MatchMode.P2P?"P2P moves are sent directly between browsers":model.minesweeperEnabled?"Empty cell: LMB safe · RMB flag":"Right-click to deselect";
@@ -77,7 +105,7 @@ function syncUI(){
   if(model.pendingPromotionPieceId!=null&&isHumanTurn()&&!transitionActive()&&!ui.promotion.open)ui.promotion.showModal();else if(ui.promotion.open&&!isHumanTurn())ui.promotion.close();dirty=true;
 }
 function draw(){
-  renderer.render(model,preImpactSolids??model.solids,renderPieces(),transitionActive()?[]:model.selected?model.legalMoves():[],preImpactMines??model.mines,preImpactClues??model.revealedClues,ui.botMarks.checked);dirty=false;
+  renderer.render(model,preImpactSolids??model.solids,renderPieces(),transitionActive()?[]:selectedMoves(),preImpactMines??model.mines,preImpactClues??model.revealedClues,ui.botMarks.checked);dirty=false;
 }
 function frame(now){const dt=Math.min(.05,(now-lastTime)/1000);lastTime=now;updateTransition(dt);if(dirty)draw();requestAnimationFrame(frame)}
 requestAnimationFrame(frame);new ResizeObserver(()=>{dirty=true}).observe(canvas);
@@ -116,7 +144,7 @@ function cancelP2PSetup(){if(p2pConnected)return;p2pSetupVersion++;peerSession.c
 function closeP2P(reason="P2P connection closed."){p2pSetupVersion++;if(peerSession.channel?.readyState==="open")peerSession.send({type:"leave"});peerSession.close();p2pConnected=false;p2pPeerReady=false;p2pLocalSide=null;p2pSequence=0;pendingPeerMessages=[];setP2PStatus(reason)}
 function sendP2PAction(action){if(!p2pConnected||!p2pPeerReady)return false;const message={...action,sequence:p2pSequence+1};if(!peerSession.send(message)){setP2PStatus("Connection lost. Leave the match or reconnect.",true);p2pConnected=false;p2pPeerReady=false;peerSession.close();syncUI();return false}p2pSequence=message.sequence;return true}
 function handlePeerState(state){
-  if(state==="connected"){p2pConnected=true;p2pPeerReady=false;setP2PStatus("Direct link established. Checking game version…");peerSession.send({type:"hello",protocol:1,side:p2pLocalSide});syncUI();return}
+  if(state==="connected"){p2pConnected=true;p2pPeerReady=false;setP2PStatus("Direct link established. Checking game version…");peerSession.send({type:"hello",protocol:P2P_PROTOCOL,side:p2pLocalSide});syncUI();return}
   if(state==="connecting"){setP2PStatus("Waiting for the direct connection…");return}
   if(state==="disconnected"){if(matchMode!==MatchMode.P2P)return;p2pConnected=false;p2pPeerReady=false;pendingPeerMessages=[];setP2PStatus("Connection lost. Leave the match to return to local play.",true);model.message="The P2P connection ended.";syncUI();return}
   if(state==="invalid-message")failP2P("The peer sent an invalid message. Leave the match to reset.");
@@ -125,7 +153,7 @@ function handlePeerMessage(message){
   if(!message||typeof message!=="object")return;
   if(message.type==="leave"){p2pConnected=false;p2pPeerReady=false;pendingPeerMessages=[];peerSession.close();setP2PStatus("Your opponent left the match.",true);model.message="Your opponent left the P2P match.";syncUI();return}
   if(matchMode!==MatchMode.P2P||!p2pConnected)return;
-  if(message.type==="hello"){const remoteSide=p2pLocalSide===Side.WHITE?Side.BLACK:Side.WHITE;if(message.protocol!==1||message.side!==remoteSide){failP2P("The peer is using a different game protocol. Start a new match from the same browser version.");return}p2pPeerReady=true;setP2PStatus(`Direct connection ready. You are ${sideName(p2pLocalSide)}.`);model.message=`P2P connected. ${sideName(model.turn)} to move.`;syncUI();return}
+  if(message.type==="hello"){const remoteSide=p2pLocalSide===Side.WHITE?Side.BLACK:Side.WHITE;if(message.protocol!==P2P_PROTOCOL||message.side!==remoteSide){failP2P("The peer is using a different game protocol. Start a new match from the same browser version.");return}p2pPeerReady=true;setP2PStatus(`Direct connection ready. You are ${sideName(p2pLocalSide)}.`);model.message=`P2P connected. ${sideName(model.turn)} to move.`;syncUI();return}
   if(!p2pPeerReady){failP2P("The peer sent a game action before protocol setup completed.");return}
   if(transitionActive()){pendingPeerMessages.push(message);return}
   applyPeerMessage(message);
@@ -134,11 +162,11 @@ function applyPeerMessage(message){
   const remoteSide=p2pLocalSide===Side.WHITE?Side.BLACK:Side.WHITE;
   if(message.sequence!==p2pSequence+1){failP2P("Move order no longer matches. Leave and start a new match.");return false}
   if(message.type==="move"){
-    if(message.turn!==model.turn||model.turn!==remoteSide||!Object.values(Plane).includes(message.plane)||!Number.isInteger(message.pieceId)||!message.target||![message.target.x,message.target.y,message.target.z].every(Number.isInteger)){failP2P("The peer move did not match this board. Leave and start a new match.");return false}
+    if(message.turn!==model.turn||model.turn!==remoteSide||!Object.values(Plane).includes(message.plane)||!Number.isInteger(message.pieceId)||typeof message.split!=="boolean"||!message.target||![message.target.x,message.target.y,message.target.z].every(Number.isInteger)){failP2P("The peer move did not match this board. Leave and start a new match.");return false}
     const moving=model.pieces.find(piece=>piece.id===message.pieceId);if(!moving||moving.side!==remoteSide){failP2P("The peer tried to move the wrong side. Leave and start a new match.");return false}
-    const beforeSolids=model.solids.slice(),beforeMines=model.mines.slice(),beforeClues=new Set(model.revealedClues),beforePieces=clonePieces(model.pieces),from={...moving.position};model.setPlane(message.plane);model.select(message.pieceId);
-    if(!model.tryMove(message.target)){failP2P("The peer sent a move that is not legal on this board.");return false}
-    p2pSequence=message.sequence;positionVersion++;startTransition(moving.id,from,beforeSolids,beforeMines,beforeClues,beforePieces);syncUI();return true;
+    model.setPlane(message.plane);
+    if(!model.select(message.pieceId)||!playMove(message.target,message.split)){failP2P("The peer sent a move that is not legal on this board.");return false}
+    p2pSequence=message.sequence;positionVersion++;syncUI();return true;
   }
   if(message.type==="promote"){
     if(model.turn!==remoteSide||model.pendingPromotionPieceId==null||!model.promote(message.kind)){failP2P("The peer sent an invalid promotion.");return false}
@@ -153,14 +181,33 @@ function queueBot(){
   if(!isBotTurn()||model.winner||model.pendingPromotionPieceId!=null||transitionActive())return;const version=++positionVersion;ui.thinking.hidden=false;syncUI();
   botTimer=setTimeout(()=>{if(version!==positionVersion||!isBotTurn())return;prepareBotTurn(model);syncUI();const state=model.cloneForBotSearch();botWorker.postMessage({version,state:{solids:[...state.solids],revealedClues:[...state.revealedClues],scanObservations:state.scanObservations,botSafeMarks:[...state.botSafeMarks],botMineFlags:[...state.botMineFlags],cavernProtected:[...state.cavernProtected],disturbedTerrain:[...state.disturbedTerrain],minesweeperEnabled:state.minesweeperEnabled,pieces:state.pieces,turn:state.turn,plane:state.plane,winner:state.winner,message:state.message,selectedId:state.selectedId,enPassantPawnId:state.enPassantPawnId,enPassantTarget:state.enPassantTarget,pendingPromotionPieceId:state.pendingPromotionPieceId,nextId:state.nextId}})},460);
 }
+function playMove(target, split) {
+  const moving = model.selected;
+  if (!moving) return false;
+  const movingId = split ? model.nextId : moving.id, from = { ...moving.position };
+  const beforeSolids = model.solids.slice(), beforeMines = model.mines.slice();
+  const beforeClues = new Set(model.revealedClues), beforePieces = clonePieces(model.pieces);
+  if (!model.tryMove(target, split)) return false;
+  if (split) {
+    const original = beforePieces.find(piece => piece.id === moving.id);
+    beforePieces.push({ ...original, id: movingId, generalComponents: original.generalComponents ^ moving.generalComponents });
+    original.generalComponents = moving.generalComponents;
+  }
+  startTransition(movingId, from, beforeSolids, beforeMines, beforeClues, beforePieces);
+  return true;
+}
 function executeMove(target){
-  const moving=model.selected;if(!moving)return;const action={type:"move",turn:model.turn,plane:model.plane,pieceId:moving.id,target:{...target}},beforeSolids=model.solids.slice(),beforeMines=model.mines.slice(),beforeClues=new Set(model.revealedClues),beforePieces=clonePieces(model.pieces),from={...moving.position};
-  if(model.tryMove(target)){positionVersion++;pendingBot=model.pendingPromotionPieceId==null&&isBotTurn();startTransition(moving.id,from,beforeSolids,beforeMines,beforeClues,beforePieces);if(matchMode===MatchMode.P2P)sendP2PAction(action)}syncUI();
+  const action={type:"move",turn:model.turn,plane:model.plane,pieceId:model.selectedId,target:{...target},split:splitMode()};
+  if(playMove(target,action.split)){positionVersion++;pendingBot=model.pendingPromotionPieceId==null&&isBotTurn();if(matchMode===MatchMode.P2P)sendP2PAction(action)}syncUI();
 }
 function hitAt(point){
   if(!isHumanTurn()||model.winner||model.pendingPromotionPieceId!=null||transitionActive())return;
-  const moveRadius=Math.max(18,32*renderer.width/1050),moves=model.selected?model.legalMoves():[];
-  const moveHits=moves.map(target=>({target,screen:renderer.project(renderer.targetPoint(model,target))})).filter(h=>Math.hypot(point.x-h.screen.x,point.y-h.screen.y)<=moveRadius).sort((a,b)=>a.screen.depth-b.screen.depth);
+  const generalSelected = model.selected?.kind === Kind.GENERAL;
+  const moveRadius = generalSelected ? Math.max(12, 18*renderer.width/1050) : Math.max(18,32*renderer.width/1050);
+  const moveHits = selectedMoves().map(target => {
+    const screen = renderer.project(renderer.targetPoint(model,target));
+    return {target, depth:screen.depth, distance:Math.hypot(point.x-screen.x,point.y-screen.y)};
+  }).filter(hit => hit.distance <= moveRadius).sort((a,b) => generalSelected ? a.distance-b.distance || a.depth-b.depth : a.depth-b.depth);
   if(moveHits.length){executeMove(moveHits[0].target);return}
   const pieceHit=renderer.pickPiece(point,model.pieces),cellHit=cellAt(point);
   if(pieceHit&&(!cellHit||pieceHit.distance<cellHit.distance))model.select(pieceHit.piece.id);else if(!toggleCellAt(cellHit,false))model.clearSelection();syncUI();
@@ -185,8 +232,21 @@ ui.hostButton.addEventListener("click",hostP2P);ui.joinButton.addEventListener("
 ui.copyInvite.addEventListener("click",()=>copyPeerCode(ui.inviteCode,ui.copyInvite,"COPY INVITE"));ui.copyResponse.addEventListener("click",()=>copyPeerCode(ui.responseCode,ui.copyResponse,"COPY RESPONSE"));
 ui.networkLeave.addEventListener("click",reset);ui.multiplayerClose.addEventListener("click",closeP2PDialog);ui.multiplayerReturn.addEventListener("click",()=>ui.multiplayer.close());
 ui.multiplayer.addEventListener("cancel",event=>{if(!p2pConnected){event.preventDefault();cancelP2PSetup()}});
+splitButton.addEventListener("click",()=>{
+  if(!compoundSelected()||!isHumanTurn()||transitionActive())return;
+  splitGeneralId=splitGeneralId===model.selectedId?null:model.selectedId;
+  syncUI();
+});
+function setSplitModifier(held) {
+  if (splitModifier === held) return;
+  splitModifier = held;
+  if (compoundSelected()) syncUI();
+}
+window.addEventListener("keyup",e=>{if(e.key==="Shift")setSplitModifier(false)});
+window.addEventListener("blur",()=>setSplitModifier(false));
 window.addEventListener("keydown",e=>{
   if(ui.help.open){if(["h","Escape"].includes(e.key))ui.help.close();return}if(ui.multiplayer.open)return;const key=e.key.toLowerCase();if(ui.promotion.open){const promotion={q:Kind.QUEEN,r:Kind.ROOK,b:Kind.BISHOP,n:Kind.KNIGHT,t:Kind.TRISHOP}[key];if(promotion)document.querySelector(`[data-kind="${promotion}"]`).click();return}
+  if(key==="shift"){setSplitModifier(true);return}
   if(["1","2","3"," ","tab","q","e","u","r","h","m","arrowup","arrowdown"].includes(key))e.preventDefault();
   if(key==="1")setPlane(Plane.XY);else if(key==="2")setPlane(Plane.XZ);else if(key==="3")setPlane(Plane.YZ);else if(key===" "){const p=[Plane.XY,Plane.XZ,Plane.YZ];setPlane(p[(p.indexOf(model.plane)+1)%3])}else if(key==="tab")cyclePiece(e.shiftKey);else if(key==="u")undo();else if(key==="r")reset();else if(key==="h")ui.help.showModal();else if(key==="m")toggleLayer();else if(key==="q"||key==="e"){renderer.yaw+=(key==="e"?1:-1)*Math.PI/2;renderer.updateCamera();syncUI()}else if(key==="arrowup"||key==="arrowdown"){renderer.heightOffset=Math.max(-7,Math.min(7,renderer.heightOffset+(key==="arrowdown"?1:-1)));renderer.updateCamera();syncUI()}else if(key==="escape"){model.clearSelection();syncUI()}
 });
