@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { TerrariumModel, Side, Kind, Plane, TRUE_3D, GeneralComponent, Outcome, v, chooseBotMove, prepareBotTurn } from "../docs/js/engine.js";
+import { TerrariumModel, Side, Kind, Plane, TRUE_3D, GeneralComponent, Outcome, BOARD_HEIGHT, BOARD_VOLUME, solidIndex, v, chooseBotMove, prepareBotTurn } from "../docs/js/engine.js";
 
 const tacticalPiece = (id, side, kind, x, y, z = 0) =>
   ({ id, side, kind, position:{ x, y, z }, hasMoved:true });
@@ -10,7 +10,7 @@ const general = (id, side, components, x, y, z) =>
 
 function tacticalPosition(pieces, turn = Side.BLACK) {
   const game = new TerrariumModel(false);
-  game.solids = new Uint8Array(8 * 8 * 16);
+  game.solids = new Uint8Array(BOARD_VOLUME);
   game.pieces = pieces;
   game.turn = turn; game.plane = Plane.XY; game.winner = null;
   game.selectedId = null; game.enPassantPawnId = null; game.enPassantTarget = null;
@@ -36,6 +36,50 @@ test("creates conventional armies with mirrored floating General defenses", () =
   }
   assert.equal(game.surfaceZ(3, 3), 7);
   assert.equal(game.turn, Side.WHITE);
+});
+
+test("the 24-layer arena has unique voxel addresses above the former ceiling", () => {
+  const game = new TerrariumModel();
+  assert.equal(BOARD_HEIGHT, 24);
+  assert.equal(game.solids.length, 8 * 8 * 24);
+  assert.equal(game.mines.length, game.solids.length);
+  assert.equal(solidIndex(7, 7, 23), BOARD_VOLUME - 1);
+  assert.ok(TerrariumModel.isInside(v(7, 7, 23)));
+  assert.ok(!TerrariumModel.isInside(v(0, 0, 24)));
+
+  assert.ok(!game.solidAt(0, 0, 16), "the old terrain stride must not alias the other column");
+  game.setSolid(0, 0, 16, true);
+  game.setSolid(0, 1, 0, false);
+  game.setSolid(0, 0, 24, true);
+  game.setSolid(7, 7, 23, true);
+  assert.ok(game.solidAt(0, 0, 16));
+  assert.ok(!game.solidAt(0, 1, 0));
+  assert.equal(game.surfaceZ(7, 7), 23);
+});
+
+test("a vertical rook ray and its fall span the entire new arena", () => {
+  const rook = tacticalPiece(1, Side.WHITE, Kind.ROOK, 3, 3);
+  const game = tacticalPosition([rook], Side.WHITE);
+  game.setPlane(Plane.XZ);
+  game.select(rook.id);
+  const vertical = game.legalMoves().filter(target => target.x === 3 && target.y === 3);
+  assert.deepEqual(vertical.map(target => target.z), Array.from({ length: 23 }, (_, index) => index + 1));
+  assert.ok(!game.tryMove(v(3, 3, 24)));
+  assert.ok(game.tryMove(v(3, 3, 23)));
+  assert.ok(!game.pieces.includes(rook));
+  assert.deepEqual(game.lastFalls.map(fall => [fall.from.z, fall.to.z, fall.perished]), [[23, 0, true]]);
+});
+
+test("a two-piece tower can be carried immediately under the new ceiling", () => {
+  const rook = tacticalPiece(1, Side.WHITE, Kind.ROOK, 3, 3, 22);
+  const rider = tacticalPiece(2, Side.WHITE, Kind.KNIGHT, 3, 3, 23);
+  const platform = general(3, Side.WHITE, GeneralComponent.ORTHOGONAL, 4, 3, 21);
+  const game = tacticalPosition([rook, rider, platform], Side.WHITE);
+  game.select(rook.id);
+  assert.ok(game.tryMove(v(4, 3, 22)));
+  assert.equal(game.pieceAt(v(4, 3, 22)), rook);
+  assert.equal(game.pieceAt(v(4, 3, 23)), rider);
+  assert.ok(game.lastFalls.some(fall => fall.pieceId === rider.id && fall.startsWithMove));
 });
 
 test("General components authorize exactly their one-cell directions on every plane", () => {
@@ -565,7 +609,7 @@ test("movement plane rotates knight offsets into XZ", () => {
 
 test("a pawn captures diagonally upward and downward on YZ without a wall latch", () => {
   const game = new TerrariumModel(false);
-  game.solids = new Uint8Array(8 * 8 * 16);
+  game.solids = new Uint8Array(BOARD_VOLUME);
   game.pieces = [
     { id:1, side:Side.WHITE, kind:Kind.PAWN, position:{x:3,y:3,z:5}, hasMoved:true },
     { id:2, side:Side.BLACK, kind:Kind.ROOK, position:{x:3,y:4,z:4}, hasMoved:true },
@@ -595,7 +639,7 @@ test("a pawn captures diagonally upward and downward on YZ without a wall latch"
 
 test("a wall-latched pawn can hop upward and settle back safely", () => {
   const game = new TerrariumModel(false);
-  game.solids = new Uint8Array(8 * 8 * 16);
+  game.solids = new Uint8Array(BOARD_VOLUME);
   game.setSolid(3, 3, 4, true);
   game.setSolid(4, 3, 5, true);
   game.pieces = [
@@ -677,7 +721,7 @@ test("a Pawn shifts an enemy directly above as cargo instead of capturing it", (
 
 test("moving the bottom piece carries its contiguous tower", () => {
   const game = new TerrariumModel(false);
-  game.solids = new Uint8Array(8 * 8 * 16);
+  game.solids = new Uint8Array(BOARD_VOLUME);
   game.setSolid(3, 1, 4, true);
   game.pieces = [
     { id:1, side:Side.WHITE, kind:Kind.ROOK, position:{x:1,y:1,z:5}, hasMoved:true },
@@ -697,7 +741,7 @@ test("moving the bottom piece carries its contiguous tower", () => {
 
 test("a tower base can capture beneath another tower and knocks off blocked members", () => {
   const game = new TerrariumModel(false);
-  game.solids = new Uint8Array(8 * 8 * 16);
+  game.solids = new Uint8Array(BOARD_VOLUME);
   game.pieces = [
     { id:1, side:Side.WHITE, kind:Kind.ROOK, position:{x:0,y:0,z:0}, hasMoved:true },
     // Obstruction is compared with the carried member, not the moving base.
@@ -750,7 +794,7 @@ test("a carried piece captures an opposing piece above the captured tower base",
 
 test("capturing the king ends the game", () => {
   const game = new TerrariumModel(false);
-  game.solids = new Uint8Array(8 * 8 * 16);
+  game.solids = new Uint8Array(BOARD_VOLUME);
   game.pieces = [
     { id:1, side:Side.WHITE, kind:Kind.ROOK, position:{x:0,y:0,z:0}, hasMoved:false },
     { id:2, side:Side.WHITE, kind:Kind.KING, position:{x:7,y:0,z:0}, hasMoved:false },
@@ -764,7 +808,7 @@ test("capturing the king ends the game", () => {
 
 test("bot checks every opponent reply for mate even when evaluation is sampled", () => {
   const game = new TerrariumModel(false);
-  game.solids = new Uint8Array(8 * 8 * 16);
+  game.solids = new Uint8Array(BOARD_VOLUME);
   game.pieces = [
     { id:1, side:Side.WHITE, kind:Kind.ROOK, position:{x:0,y:0,z:0}, hasMoved:false },
     { id:2, side:Side.WHITE, kind:Kind.KING, position:{x:7,y:7,z:0}, hasMoved:false },
@@ -827,8 +871,8 @@ test("bot move selection supports White for Bot vs Bot mode", () => {
 
 test("bot search receives confirmed mines but never the hidden minefield", () => {
   const game = new TerrariumModel(false);
-  game.solids = new Uint8Array(8 * 8 * 16);
-  game.mines = new Uint8Array(8 * 8 * 16);
+  game.solids = new Uint8Array(BOARD_VOLUME);
+  game.mines = new Uint8Array(BOARD_VOLUME);
   game.botMineFlags = new Set(["1,1,0"]);
   game.botSafeMarks = new Set();
   game.setSolid(1, 1, 0, true);
@@ -843,8 +887,8 @@ test("bot search receives confirmed mines but never the hidden minefield", () =>
 
 test("bot deduces markers from overlapping integer scans and visible clues", () => {
   const scouted = new TerrariumModel(false);
-  scouted.solids = new Uint8Array(8 * 8 * 16);
-  scouted.mines = new Uint8Array(8 * 8 * 16);
+  scouted.solids = new Uint8Array(BOARD_VOLUME);
+  scouted.mines = new Uint8Array(BOARD_VOLUME);
   scouted.revealedClues = new Set();scouted.botSafeMarks = new Set();scouted.botMineFlags = new Set();
   scouted.cavernProtected = new Set();scouted.disturbedTerrain = new Set();
   scouted.minesweeperEnabled = true;scouted.turn = Side.WHITE;scouted.plane = Plane.XY;scouted.winner = null;scouted.selectedId = null;
@@ -862,7 +906,7 @@ test("bot deduces markers from overlapping integer scans and visible clues", () 
   assert.equal(scouted.botSafeMarks.has("3,3,2"), true, "overlapping totals prove the clear location");
 
   const deduced = new TerrariumModel(false);
-  deduced.solids = new Uint8Array(8 * 8 * 16);deduced.mines = new Uint8Array(8 * 8 * 16);
+  deduced.solids = new Uint8Array(BOARD_VOLUME);deduced.mines = new Uint8Array(BOARD_VOLUME);
   deduced.revealedClues = new Set(["0,0,0"]);deduced.botSafeMarks = new Set();deduced.botMineFlags = new Set();
   deduced.cavernProtected = new Set();deduced.disturbedTerrain = new Set();
   deduced.minesweeperEnabled = true;deduced.turn = Side.BLACK;deduced.plane = Plane.XY;deduced.winner = null;deduced.selectedId = null;deduced.pieces = [];
@@ -887,6 +931,10 @@ test("the Minesweeper addon is opt-in and builds a safe-top clue field", () => {
     assert.equal(game.solidAt(x,y,7), true, "caverns must not breach the starting surface");
   }
   assert.ok([...game.revealedClues].some(cell => cell.startsWith("-1,")), "outer clue shell is revealed");
+  assert.ok(game.revealedClues.has("3,3,24"), "the clue shell extends past the new ceiling");
+  assert.ok(!game.revealedClues.has("3,3,16"), "the former ceiling is regular air");
+  assert.equal(game.clueAt(v(3, 3, 24)), 0);
+  assert.equal(game.clueAt(v(3, 3, 25)), null);
   let carved=0;for(let x=0;x<8;x++)for(let y=0;y<8;y++)for(let z=0;z<7;z++)if(!game.solidAt(x,y,z))carved++;
   assert.ok(carved>0, "zero regions carve pregame caverns");
   assert.equal(game.resolveTerrainGravity([]),false,"pregame cavern ceilings stay stable until nearby disturbance");
@@ -997,7 +1045,7 @@ test("excavating a mine blasts pieces in 3x3x3 without collateral terrain damage
     tacticalPiece(2,Side.BLACK,Kind.KNIGHT,4,4,3),
     tacticalPiece(3,Side.BLACK,Kind.KING,7,7),
   ],Side.WHITE);
-  game.minesweeperEnabled=true;game.mines=new Uint8Array(8*8*16);game.revealedClues=new Set();
+  game.minesweeperEnabled=true;game.mines=new Uint8Array(BOARD_VOLUME);game.revealedClues=new Set();
   game.setSolid(3,3,3,true);game.setSolid(2,3,3,true);game.mines[game.solidIndex(3,3,3)]=1;
   const events=[];game.removeTerrain({x:3,y:3,z:3},events);
   assert.equal(game.pieces.some(piece=>piece.id===1||piece.id===2),false);
@@ -1008,7 +1056,7 @@ test("excavating a mine blasts pieces in 3x3x3 without collateral terrain damage
 
 test("a falling projectile is destroyed at a mine contact and cannot continue", () => {
   const game=tacticalPosition([tacticalPiece(1,Side.WHITE,Kind.ROOK,3,3,10)],Side.WHITE);
-  game.minesweeperEnabled=true;game.mines=new Uint8Array(8*8*16);game.revealedClues=new Set();
+  game.minesweeperEnabled=true;game.mines=new Uint8Array(BOARD_VOLUME);game.revealedClues=new Set();
   game.setSolid(3,3,7,true);game.setSolid(3,3,3,true);
   game.mines[game.solidIndex(3,3,7)]=1;
   const events=[];game.resolveGravity(events);

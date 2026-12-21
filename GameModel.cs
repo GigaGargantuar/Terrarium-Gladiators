@@ -59,10 +59,13 @@ public sealed class ScanObservation
 
 public sealed class TerrariumModel
 {
+    public const int BoardSide = 8;
+    public const int BoardHeight = 24;
+
     private const GeneralComponent FullGeneralMask = GeneralComponent.SpaceDiagonal |
         GeneralComponent.PlaneDiagonal | GeneralComponent.Orthogonal;
 
-    private static readonly (Int3 Offset, GeneralComponent Component)[] GeneralSteps =
+    internal static readonly IReadOnlyList<(Int3 Offset, GeneralComponent Component)> GeneralSteps =
         (from x in new[] { -1, 0, 1 }
          from y in new[] { -1, 0, 1 }
          from z in new[] { -1, 0, 1 }
@@ -77,11 +80,11 @@ public sealed class TerrariumModel
         MovementPlane Plane, Side? Winner, string Message, int? SelectedId,
         int? EnPassantPawnId, Int3? EnPassantTarget, int? PendingPromotionPieceId, int NextId);
 
-    private readonly Stack<Snapshot> _history = new();
+    private readonly List<Snapshot> _history = new();
     private int _nextId;
 
-    public bool[,,] Solids { get; private set; } = new bool[8, 8, 16];
-    public bool[,,] Mines { get; private set; } = new bool[8, 8, 16];
+    public bool[,,] Solids { get; private set; } = new bool[BoardSide, BoardSide, BoardHeight];
+    public bool[,,] Mines { get; private set; } = new bool[BoardSide, BoardSide, BoardHeight];
     public HashSet<Int3> RevealedClues { get; private set; } = new();
     public HashSet<Int3> SafeMarks { get; private set; } = new();
     public HashSet<Int3> MineFlags { get; private set; } = new();
@@ -104,6 +107,7 @@ public sealed class TerrariumModel
     private int? EnPassantPawnId { get; set; }
     private Int3? EnPassantTarget { get; set; }
     public ChessPiece? Selected => Pieces.FirstOrDefault(p => p.Id == SelectedId);
+    internal int MoveCount => _history.Count;
 
     public TerrariumModel() => Reset();
 
@@ -140,7 +144,7 @@ public sealed class TerrariumModel
     internal TerrariumModel CloneForBotSearch()
     {
         var copy = CloneForSimulation();
-        copy.Mines = new bool[8, 8, 16];
+        copy.Mines = new bool[BoardSide, BoardSide, BoardHeight];
         foreach (var cell in BotMineFlags.Where(cell => IsInside(cell) && Solids[cell.X, cell.Y, cell.Z]))
             copy.Mines[cell.X, cell.Y, cell.Z] = true;
         return copy;
@@ -148,14 +152,14 @@ public sealed class TerrariumModel
 
     public void Reset(int? mineSeed = null)
     {
-        Solids = new bool[8, 8, 16];
+        Solids = new bool[BoardSide, BoardSide, BoardHeight];
         for (var x = 0; x < 8; x++)
         for (var y = 0; y < 8; y++)
         for (var z = 0; z < 8; z++)
             Solids[x, y, z] = true;
 
         if (MinesweeperEnabled) GenerateMinefield(mineSeed);
-        else { Mines = new bool[8, 8, 16]; RevealedClues = new HashSet<Int3>(); CavernProtected = new HashSet<Int3>(); DisturbedTerrain = new HashSet<Int3>(); }
+        else { Mines = new bool[BoardSide, BoardSide, BoardHeight]; RevealedClues = new HashSet<Int3>(); CavernProtected = new HashSet<Int3>(); DisturbedTerrain = new HashSet<Int3>(); }
         SafeMarks = new HashSet<Int3>();
         MineFlags = new HashSet<Int3>();
         BotSafeMarks = new HashSet<Int3>();
@@ -190,7 +194,7 @@ public sealed class TerrariumModel
 
     private void GenerateMinefield(int? seed = null)
     {
-        Mines = new bool[8, 8, 16];
+        Mines = new bool[BoardSide, BoardSide, BoardHeight];
         RevealedClues = new HashSet<Int3>(); CavernProtected = new HashSet<Int3>(); DisturbedTerrain = new HashSet<Int3>();
         var random = seed is { } value ? new Random(value) : Random.Shared;
         var eligible = new List<Int3>(8 * 8 * 7);
@@ -203,8 +207,11 @@ public sealed class TerrariumModel
         }
         var mineCount = (int)Math.Round(eligible.Count * .2, MidpointRounding.AwayFromZero);
         foreach (var cell in eligible.Take(mineCount)) Mines[cell.X, cell.Y, cell.Z] = true;
-        for (var x = -1; x <= 8; x++) for (var y = -1; y <= 8; y++) for (var z = -1; z <= 16; z++)
-            if (x is < 0 or > 7 || y is < 0 or > 7 || z is < 0 or > 15) RevealedClues.Add(new Int3(x, y, z));
+        for (var x = -1; x <= BoardSide; x++) for (var y = -1; y <= BoardSide; y++) for (var z = -1; z <= BoardHeight; z++)
+        {
+            var shellCell = new Int3(x, y, z);
+            if (!IsInside(shellCell)) RevealedClues.Add(shellCell);
+        }
         CarveZeroCaverns();
         for (var x = 0; x < 8; x++) for (var y = 0; y < 8; y++) for (var z = 0; z < 8; z++)
         {
@@ -235,7 +242,7 @@ public sealed class TerrariumModel
 
     public int? ClueAt(Int3 p)
     {
-        if (p.X is < -1 or > 8 || p.Y is < -1 or > 8 || p.Z is < -1 or > 16 || IsMine(p)) return null;
+        if (!IsInClueVolume(p) || IsMine(p)) return null;
         var count = 0;
         for (var dx = -1; dx <= 1; dx++) for (var dy = -1; dy <= 1; dy++) for (var dz = -1; dz <= 1; dz++)
             if ((dx != 0 || dy != 0 || dz != 0) && IsMine(p + new Int3(dx, dy, dz))) count++;
@@ -603,7 +610,7 @@ public sealed class TerrariumModel
     private List<ChessPiece> TowerAbove(ChessPiece piece)
     {
         var result = new List<ChessPiece>();
-        for (var z = piece.Position.Z + 1; z < 16; z++)
+        for (var z = piece.Position.Z + 1; z < BoardHeight; z++)
         {
             var above = PieceAt(new Int3(piece.Position.X, piece.Position.Y, z));
             if (above is null || above.Kind == PieceKind.General) break;
@@ -761,7 +768,7 @@ public sealed class TerrariumModel
         var carriedIds = UpwardCarriedIds(piece);
         foreach (var direction in directions)
         {
-            for (var distance = 1; distance < 16; distance++)
+            for (var distance = 1; distance < BoardHeight; distance++)
             {
                 var target = piece.Position + direction * distance;
                 if (!IsInside(target)) break;
@@ -1077,7 +1084,7 @@ public sealed class TerrariumModel
                                 {
                                     var member = tower[projectileIndex];
                                     var from = member.Position;
-                                    var at = new Int3(x, y, Math.Min(15, contact.Z + projectileIndex));
+                                    var at = new Int3(x, y, Math.Min(BoardHeight - 1, contact.Z + projectileIndex));
                                     var perished = projectileIndex <= 1;
                                     LastFalls.Add(new PieceFallEvent(member.Id, member.Side, member.Kind, from, at, perished));
                                     if (perished) DestroyPiece(member, $"{member.Kind} was destroyed by a mine during its fall.");
@@ -1217,10 +1224,11 @@ public sealed class TerrariumModel
         // A flat solid 3x3 shelf with an entirely empty 3x3 layer beneath it
         // loses its center cube to gravity. One cell is resolved per pass so
         // larger collapses cascade predictably.
-        for (var z = 1; z < 16; z++)
+        for (var z = 1; z < BoardHeight; z++)
         for (var x = 1; x < 7; x++)
         for (var y = 1; y < 7; y++)
         {
+            if (!Solids[x, y, z]) continue;
             var flatPatch = true;
             var supportedBelow = false;
             for (var dx = -1; dx <= 1; dx++)
@@ -1332,7 +1340,8 @@ public sealed class TerrariumModel
     public bool Undo()
     {
         if (_history.Count == 0) return false;
-        var snapshot = _history.Pop();
+        var snapshot = _history[^1];
+        _history.RemoveAt(_history.Count - 1);
         Solids = (bool[,,])snapshot.Solids.Clone();
         Mines = (bool[,,])snapshot.Mines.Clone();
         RevealedClues = new HashSet<Int3>(snapshot.RevealedClues);
@@ -1355,19 +1364,38 @@ public sealed class TerrariumModel
         return true;
     }
 
-    private void PushHistory() => _history.Push(new Snapshot((bool[,,])Solids.Clone(), (bool[,,])Mines.Clone(),
+    private void PushHistory() => _history.Add(new Snapshot((bool[,,])Solids.Clone(), (bool[,,])Mines.Clone(),
         new HashSet<Int3>(RevealedClues), ScanObservations.Select(observation => observation.Clone()).ToList(),
         new HashSet<Int3>(CavernProtected), new HashSet<Int3>(DisturbedTerrain), Pieces.Select(p => p.Clone()).ToList(), Turn, Plane, Winner, Message, SelectedId,
         EnPassantPawnId, EnPassantTarget, PendingPromotionPieceId, _nextId));
 
+    internal TerrariumModel HistoricalPosition(int move)
+    {
+        var snapshot = _history[move];
+        return new TerrariumModel(false)
+        {
+            Solids = (bool[,,])snapshot.Solids.Clone(),
+            Mines = (bool[,,])snapshot.Mines.Clone(),
+            RevealedClues = new HashSet<Int3>(snapshot.RevealedClues),
+            MinesweeperEnabled = MinesweeperEnabled,
+            Pieces = snapshot.Pieces.Select(piece => piece.Clone()).ToList(),
+            Turn = snapshot.Turn,
+            Winner = snapshot.Winner
+        };
+    }
+
     public ChessPiece? PieceAt(Int3 p) => Pieces.FirstOrDefault(piece => piece.Position == p);
     public bool IsSolid(Int3 p) => IsInside(p) && Solids[p.X, p.Y, p.Z];
     public bool IsEmpty(Int3 p) => IsInside(p) && !IsSolid(p) && PieceAt(p) is null;
-    public static bool IsInside(Int3 p) => p.X is >= 0 and < 8 && p.Y is >= 0 and < 8 && p.Z is >= 0 and < 16;
+    public static bool IsInside(Int3 p) => p.X is >= 0 and < BoardSide &&
+        p.Y is >= 0 and < BoardSide && p.Z is >= 0 and < BoardHeight;
+
+    internal static bool IsInClueVolume(Int3 p) => p.X is >= -1 and <= BoardSide &&
+        p.Y is >= -1 and <= BoardSide && p.Z is >= -1 and <= BoardHeight;
 
     public int SurfaceZ(int x, int y)
     {
-        for (var z = 15; z >= 0; z--)
+        for (var z = BoardHeight - 1; z >= 0; z--)
             if (Solids[x, y, z]) return z;
         return -1;
     }
@@ -1402,7 +1430,7 @@ public sealed class TerrariumModel
             // Use the impact resolver for cushioning previews. Hidden mines
             // remain unknown until the player actually triggers or scouts them.
             var simulation = CloneForSimulation();
-            simulation.Mines = new bool[8, 8, 16];
+            simulation.Mines = new bool[BoardSide, BoardSide, BoardHeight];
             if (simulation.TryMove(target))
             {
                 if (simulation.Pieces.All(piece => piece.Id != moving.Id)) return MoveOutcome.Fatal;

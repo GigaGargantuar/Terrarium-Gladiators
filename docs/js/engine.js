@@ -7,8 +7,14 @@ export const GeneralComponent = Object.freeze({ ORTHOGONAL: 1, PLANE_DIAGONAL: 2
 export const Plane = Object.freeze({ XY: "XY", XZ: "XZ", YZ: "YZ" });
 export const TRUE_3D = "3D";
 export const Outcome = Object.freeze({ SAFE: "Safe", CRATER: "CraterSurvived", EXCAVATION: "Excavation", FATAL: "Fatal" });
+export const BOARD_WIDTH = 8;
+export const BOARD_HEIGHT = 24;
+export const BOARD_VOLUME = BOARD_WIDTH * BOARD_WIDTH * BOARD_HEIGHT;
+const terrainHeight = 8;
 
 export const v = (x, y, z) => ({ x, y, z });
+export const solidIndex = (x, y, z) => (x * BOARD_WIDTH + y) * BOARD_HEIGHT + z;
+const inArena = (x, y, z) => x >= 0 && x < BOARD_WIDTH && y >= 0 && y < BOARD_WIDTH && z >= 0 && z < BOARD_HEIGHT;
 const add = (a, b) => v(a.x + b.x, a.y + b.y, a.z + b.z);
 const sub = (a, b) => v(a.x - b.x, a.y - b.y, a.z - b.z);
 const mul = (a, n) => v(a.x * n, a.y * n, a.z * n);
@@ -57,8 +63,8 @@ function canMergeGenerals(mover, occupant, components = mover.generalComponents)
 
 export class TerrariumModel {
   constructor(initialize = true, minesweeperEnabled = false) {
-    this.solids = new Uint8Array(8 * 8 * 16);
-    this.mines = new Uint8Array(8 * 8 * 16);
+    this.solids = new Uint8Array(BOARD_VOLUME);
+    this.mines = new Uint8Array(BOARD_VOLUME);
     this.revealedClues = new Set();
     this.safeMarks = new Set();
     this.mineFlags = new Set();
@@ -76,15 +82,15 @@ export class TerrariumModel {
     if (initialize) this.reset();
   }
 
-  solidIndex(x, y, z) { return x * 128 + y * 16 + z; }
-  solidAt(x, y, z) { return this.solids[this.solidIndex(x, y, z)] === 1; }
-  setSolid(x, y, z, value) { this.solids[this.solidIndex(x, y, z)] = value ? 1 : 0; }
-  mineAt(x, y, z) { return x>=0&&x<8&&y>=0&&y<8&&z>=0&&z<16&&this.mines?.[this.solidIndex(x,y,z)]===1; }
+  solidIndex(x, y, z) { return solidIndex(x, y, z); }
+  solidAt(x, y, z) { return inArena(x, y, z) && this.solids[solidIndex(x, y, z)] === 1; }
+  setSolid(x, y, z, value) { if (inArena(x, y, z)) this.solids[solidIndex(x, y, z)] = value ? 1 : 0; }
+  mineAt(x, y, z) { return inArena(x, y, z) && this.mines?.[solidIndex(x, y, z)] === 1; }
 
   reset(mineSeed=null) {
-    this.solids = new Uint8Array(8 * 8 * 16);
-    for (let x = 0; x < 8; x++) for (let y = 0; y < 8; y++) for (let z = 0; z < 8; z++) this.setSolid(x, y, z, true);
-    if(this.minesweeperEnabled)this.generateMinefield(mineSeed??TerrariumModel.randomMineSeed());else{this.mines=new Uint8Array(8*8*16);this.revealedClues=new Set();this.cavernProtected=new Set();this.disturbedTerrain=new Set()}
+    this.solids = new Uint8Array(BOARD_VOLUME);
+    for (let x = 0; x < BOARD_WIDTH; x++) for (let y = 0; y < BOARD_WIDTH; y++) for (let z = 0; z < terrainHeight; z++) this.setSolid(x, y, z, true);
+    if(this.minesweeperEnabled)this.generateMinefield(mineSeed??TerrariumModel.randomMineSeed());else{this.mines=new Uint8Array(BOARD_VOLUME);this.revealedClues=new Set();this.cavernProtected=new Set();this.disturbedTerrain=new Set()}
     this.safeMarks=new Set();this.mineFlags=new Set();this.botSafeMarks=new Set();this.botMineFlags=new Set();this.scanObservations=[];
     this.pieces = [];
     this.nextId = 1;
@@ -129,22 +135,21 @@ export class TerrariumModel {
   static randomMineSeed(){let seed;if(globalThis.crypto?.getRandomValues){const value=new Uint32Array(1);globalThis.crypto.getRandomValues(value);seed=value[0]}else seed=(Date.now()^Math.floor(Math.random()*0x100000000))>>>0;if(seed===TerrariumModel.lastMineSeed)seed=(seed+1)>>>0;TerrariumModel.lastMineSeed=seed;return seed}
 
   generateMinefield(seed) {
-    this.mines = new Uint8Array(8*8*16); this.revealedClues = new Set();this.cavernProtected=new Set();this.disturbedTerrain=new Set();
+    this.mines = new Uint8Array(BOARD_VOLUME); this.revealedClues = new Set();this.cavernProtected=new Set();this.disturbedTerrain=new Set();
     let state=seed>>>0,random=()=>{state=(Math.imul(state,1664525)+1013904223)>>>0;return state/0x100000000};
-    const eligible=[];for(let x=0;x<8;x++)for(let y=0;y<8;y++)for(let z=0;z<7;z++)eligible.push(this.solidIndex(x,y,z));
+    const eligible=[];for(let x=0;x<BOARD_WIDTH;x++)for(let y=0;y<BOARD_WIDTH;y++)for(let z=0;z<terrainHeight-1;z++)eligible.push(this.solidIndex(x,y,z));
     for(let i=eligible.length-1;i>0;i--){const swap=Math.floor(random()*(i+1));[eligible[i],eligible[swap]]=[eligible[swap],eligible[i]]}
     const mineCount=Math.round(eligible.length*.2);for(let i=0;i<mineCount;i++)this.mines[eligible[i]]=1;
-    // The one-cell shell makes the clue volume 10 x 10 x 18 (10 x 18 x 10
-    // when written in the game's X/Z/Y display order).
-    for(let x=-1;x<=8;x++)for(let y=-1;y<=8;y++)for(let z=-1;z<=16;z++)
-      if(x<0||x>7||y<0||y>7||z<0||z>15)this.revealedClues.add(key(v(x,y,z)));
+    // Include one clue layer outside each face of the play volume.
+    for(let x=-1;x<=BOARD_WIDTH;x++)for(let y=-1;y<=BOARD_WIDTH;y++)for(let z=-1;z<=BOARD_HEIGHT;z++)
+      if(!inArena(x,y,z))this.revealedClues.add(key(v(x,y,z)));
     this.carveZeroCaverns();
     for(let x=0;x<8;x++)for(let y=0;y<8;y++)for(let z=0;z<8;z++)if(this.solidAt(x,y,z))
       for(let dx=-1;dx<=1;dx++)for(let dy=-1;dy<=1;dy++)for(let dz=-1;dz<=1;dz++)if(!this.solidAt(x+dx,y+dy,z+dz)&&x+dx>=0&&x+dx<8&&y+dy>=0&&y+dy<8&&z+dz>=0&&z+dz<7)this.cavernProtected.add(key(v(x,y,z)));
   }
 
   clueAt(p) {
-    if(p.x< -1||p.x>8||p.y< -1||p.y>8||p.z< -1||p.z>16||this.mineAt(p.x,p.y,p.z))return null;
+    if(p.x< -1||p.x>BOARD_WIDTH||p.y< -1||p.y>BOARD_WIDTH||p.z< -1||p.z>BOARD_HEIGHT||this.mineAt(p.x,p.y,p.z))return null;
     let count=0;for(let dx=-1;dx<=1;dx++)for(let dy=-1;dy<=1;dy++)for(let dz=-1;dz<=1;dz++)
       if((dx||dy||dz)&&this.mineAt(p.x+dx,p.y+dy,p.z+dz))count++;
     return count;
@@ -163,7 +168,7 @@ export class TerrariumModel {
   cloneForSimulation() {
     const copy = new TerrariumModel(false);
     copy.solids = this.solids.slice();
-    copy.mines = this.mines?.slice()??new Uint8Array(8*8*16);
+    copy.mines = this.mines?.slice()??new Uint8Array(BOARD_VOLUME);
     copy.revealedClues = new Set(this.revealedClues??[]);
     copy.safeMarks = new Set(this.safeMarks??[]);copy.mineFlags = new Set(this.mineFlags??[]);
     copy.botSafeMarks = new Set(this.botSafeMarks??[]);copy.botMineFlags = new Set(this.botMineFlags??[]);
@@ -181,7 +186,7 @@ export class TerrariumModel {
   }
 
   cloneForBotSearch() {
-    const copy=this.cloneForSimulation();copy.mines=new Uint8Array(8*8*16);
+    const copy=this.cloneForSimulation();copy.mines=new Uint8Array(BOARD_VOLUME);
     for(const encoded of this.botMineFlags??[]){const[x,y,z]=encoded.split(",").map(Number);if(TerrariumModel.isInside(v(x,y,z))&&this.solidAt(x,y,z))copy.mines[copy.solidIndex(x,y,z)]=1}
     return copy;
   }
@@ -197,9 +202,9 @@ export class TerrariumModel {
   clearSelection() { this.selectedId = null; }
   toggleCellMark(cell,mineFlag){if(!this.minesweeperEnabled||!TerrariumModel.isInside(cell)||this.pieceAt(cell))return false;const encoded=key(cell),selected=mineFlag?this.mineFlags:this.safeMarks,other=mineFlag?this.safeMarks:this.mineFlags;other.delete(encoded);const enabled=!selected.has(encoded);if(enabled)selected.add(encoded);else selected.delete(encoded);this.message=enabled?`${TerrariumModel.cellName(cell)} marked ${mineFlag?"as a suspected mine":"safe to reveal"}. Marking is free.`:`Marker removed from ${TerrariumModel.cellName(cell)}.`;return true}
 
-  static isInside(p) { return p.x >= 0 && p.x < 8 && p.y >= 0 && p.y < 8 && p.z >= 0 && p.z < 16; }
+  static isInside(p) { return inArena(p.x, p.y, p.z); }
   pieceAt(p) { return this.pieces.find(piece => eq(piece.position, p)) ?? null; }
-  isSolid(p) { return TerrariumModel.isInside(p) && this.solidAt(p.x, p.y, p.z); }
+  isSolid(p) { return this.solidAt(p.x, p.y, p.z); }
   isEmpty(p) { return TerrariumModel.isInside(p) && !this.isSolid(p) && !this.pieceAt(p); }
 
   legalMoves(piece = this.selected, includeCastling = true, split = false) {
@@ -345,7 +350,7 @@ export class TerrariumModel {
 
   towerAbove(piece) {
     const result = [];
-    for (let z = piece.position.z + 1; z < 16; z++) {
+    for (let z = piece.position.z + 1; z < BOARD_HEIGHT; z++) {
       const above = this.pieceAt(v(piece.position.x, piece.position.y, z));
       if (!above || above.kind === Kind.GENERAL) break;
       result.push(above);
@@ -415,7 +420,7 @@ export class TerrariumModel {
       this.plane = originalPlane;
     }
   }
-  addSliding(piece,result,directions){const carriedIds=this.upwardCarriedIds(piece);for(const direction of directions){for(let distance=1;distance<16;distance++){const target=add(piece.position,mul(direction,distance));if(!TerrariumModel.isInside(target))break;if(this.isSolid(target)){if(this.canExcavate(piece,target))result.push(target);break;}const occupant=this.pieceAt(target);if(!occupant||carriedIds.has(occupant.id)){result.push(target);continue;}if(occupant.side!==piece.side)result.push(target);break;}}}
+  addSliding(piece,result,directions){const carriedIds=this.upwardCarriedIds(piece);for(const direction of directions){for(let distance=1;distance<BOARD_HEIGHT;distance++){const target=add(piece.position,mul(direction,distance));if(!TerrariumModel.isInside(target))break;if(this.isSolid(target)){if(this.canExcavate(piece,target))result.push(target);break;}const occupant=this.pieceAt(target);if(!occupant||carriedIds.has(occupant.id)){result.push(target);continue;}if(occupant.side!==piece.side)result.push(target);break;}}}
   addStepping(piece,result,offsets){const carriedIds=this.upwardCarriedIds(piece);for(const offset of offsets){const target=add(piece.position,offset);if(!TerrariumModel.isInside(target))continue;if(this.isSolid(target)){if(this.canExcavate(piece,target))result.push(target);continue;}const occupant=this.pieceAt(target);if(!occupant||carriedIds.has(occupant.id)||occupant.side!==piece.side)result.push(target);}}
 
   tryMove(target, requestedSplit = false) {
@@ -665,7 +670,7 @@ export class TerrariumModel {
     }
   }
 
-  resolveTerrainGravity(events,pieceId=null,contact=null){for(let z=1;z<16;z++)for(let x=1;x<7;x++)for(let y=1;y<7;y++){let flat=true,supported=false;for(let dx=-1;dx<=1;dx++)for(let dy=-1;dy<=1;dy++){flat=flat&&this.solidAt(x+dx,y+dy,z);supported=supported||this.solidAt(x+dx,y+dy,z-1);}if(!flat||supported)continue;const center=v(x,y,z),eventContact=contact??center,protectedCavern=this.cavernProtected?.has(key(center)),nearDisturbance=[...(this.disturbedTerrain??[])].some(encoded=>{const[a,b,c]=encoded.split(",").map(Number);return Math.max(Math.abs(a-x),Math.abs(b-y),Math.abs(c-z))<=1});if(protectedCavern&&!nearDisturbance)continue;this.removeTerrain(center,events,pieceId,eventContact);let hitZ=-1,hitPiece=null;for(let scan=z-1;scan>=0;scan--){hitPiece=this.pieceAt(v(x,y,scan));if(hitPiece||this.solidAt(x,y,scan)){hitZ=scan;break;}}let landingZ;if(hitPiece){this.lastPieceRemovals.push({pieceId:hitPiece.id,sourcePieceId:pieceId,contact:{...eventContact}});this.destroyPiece(hitPiece,`${hitPiece.kind} was squashed by a falling cube cell.`);events.push(`Falling terrain squashed ${hitPiece.side} ${hitPiece.kind}!`);const crater=this.excavateCraterBelow(x,y,hitZ-1,events,pieceId);landingZ=crater>=0?crater:hitZ;if(crater>=0)events.push(`The crushed piece left a crater at ${TerrariumModel.cellName(v(x,y,crater))}!`);}else landingZ=Math.max(0,hitZ+1);this.setSolid(x,y,landingZ,true);this.lastTerrainChanges?.push({cell:v(x,y,landingZ),solid:true,pieceId,contact:{...eventContact}});events.push(`Unsupported 3×3 shelf collapsed: center cube fell ${z-landingZ} cell(s).`);return true;}return false;}
+  resolveTerrainGravity(events,pieceId=null,contact=null){for(let z=1;z<BOARD_HEIGHT;z++)for(let x=1;x<BOARD_WIDTH-1;x++)for(let y=1;y<BOARD_WIDTH-1;y++){if(!this.solidAt(x,y,z))continue;let flat=true,supported=false;for(let dx=-1;dx<=1;dx++)for(let dy=-1;dy<=1;dy++){flat=flat&&this.solidAt(x+dx,y+dy,z);supported=supported||this.solidAt(x+dx,y+dy,z-1);}if(!flat||supported)continue;const center=v(x,y,z),eventContact=contact??center,protectedCavern=this.cavernProtected?.has(key(center)),nearDisturbance=[...(this.disturbedTerrain??[])].some(encoded=>{const[a,b,c]=encoded.split(",").map(Number);return Math.max(Math.abs(a-x),Math.abs(b-y),Math.abs(c-z))<=1});if(protectedCavern&&!nearDisturbance)continue;this.removeTerrain(center,events,pieceId,eventContact);let hitZ=-1,hitPiece=null;for(let scan=z-1;scan>=0;scan--){hitPiece=this.pieceAt(v(x,y,scan));if(hitPiece||this.solidAt(x,y,scan)){hitZ=scan;break;}}let landingZ;if(hitPiece){this.lastPieceRemovals.push({pieceId:hitPiece.id,sourcePieceId:pieceId,contact:{...eventContact}});this.destroyPiece(hitPiece,`${hitPiece.kind} was squashed by a falling cube cell.`);events.push(`Falling terrain squashed ${hitPiece.side} ${hitPiece.kind}!`);const crater=this.excavateCraterBelow(x,y,hitZ-1,events,pieceId);landingZ=crater>=0?crater:hitZ;if(crater>=0)events.push(`The crushed piece left a crater at ${TerrariumModel.cellName(v(x,y,crater))}!`);}else landingZ=Math.max(0,hitZ+1);this.setSolid(x,y,landingZ,true);this.lastTerrainChanges?.push({cell:v(x,y,landingZ),solid:true,pieceId,contact:{...eventContact}});events.push(`Unsupported 3×3 shelf collapsed: center cube fell ${z-landingZ} cell(s).`);return true;}return false;}
   excavateCraterBelow(x,y,startZ,events=[],pieceId=null){for(let z=startZ;z>=0;z--)if(this.solidAt(x,y,z)){this.removeTerrain(v(x,y,z),events,pieceId);return z;}return -1;}
   hasSupport(p,releasedPawnId=null){if(p.z<=0)return true;const below={...p,z:p.z-1},piece=this.pieceAt(p);return piece?.kind===Kind.GENERAL||this.isSolid(below)||!!this.pieceAt(below)||(piece?.kind===Kind.PAWN&&piece.id!==releasedPawnId&&this.isWallLatched(p));}
   canPawnRest(p){if(!TerrariumModel.isInside(p))return false;if(p.z===0)return true;const below={...p,z:p.z-1};return this.isSolid(below)||!!this.pieceAt(below)||this.isWallLatched(p);}
@@ -674,8 +679,8 @@ export class TerrariumModel {
   destroyPiece(piece,reason){this.pieces=this.pieces.filter(p=>p!==piece);if(piece.kind===Kind.KING){this.winner=other(piece.side);this.message=`${reason}  ${this.winner} wins!`;}}
 
   pushHistory(){this.history.push({solids:this.solids.slice(),mines:this.mines?.slice(),revealedClues:[...(this.revealedClues??[])],scanObservations:(this.scanObservations??[]).map(observation=>({...observation,origin:{...observation.origin},cells:[...observation.cells]})),cavernProtected:[...(this.cavernProtected??[])],disturbedTerrain:[...(this.disturbedTerrain??[])],pieces:this.pieces.map(clonePiece),turn:this.turn,plane:this.plane,winner:this.winner,message:this.message,selectedId:this.selectedId,enPassantPawnId:this.enPassantPawnId,enPassantTarget:this.enPassantTarget&&{...this.enPassantTarget},pendingPromotionPieceId:this.pendingPromotionPieceId,nextId:this.nextId});}
-  undo(){const s=this.history.pop();if(!s)return false;this.solids=s.solids.slice();this.mines=s.mines?.slice()??new Uint8Array(8*8*16);this.revealedClues=new Set(s.revealedClues??[]);this.scanObservations=(s.scanObservations??[]).map(observation=>({...observation,origin:{...observation.origin},cells:[...observation.cells]}));this.cavernProtected=new Set(s.cavernProtected??[]);this.disturbedTerrain=new Set(s.disturbedTerrain??[]);this.pieces=s.pieces.map(clonePiece);this.turn=s.turn;this.plane=s.plane;this.winner=s.winner;this.message="Move undone.";this.selectedId=s.selectedId;this.enPassantPawnId=s.enPassantPawnId;this.enPassantTarget=s.enPassantTarget&&{...s.enPassantTarget};this.pendingPromotionPieceId=s.pendingPromotionPieceId;this.nextId=s.nextId;this.lastFalls=[];this.lastTerrainChanges=[];this.lastPieceRemovals=[];return true;}
-  surfaceZ(x,y){for(let z=15;z>=0;z--)if(this.solidAt(x,y,z))return z;return -1;}
+  undo(){const s=this.history.pop();if(!s)return false;this.solids=s.solids.slice();this.mines=s.mines?.slice()??new Uint8Array(BOARD_VOLUME);this.revealedClues=new Set(s.revealedClues??[]);this.scanObservations=(s.scanObservations??[]).map(observation=>({...observation,origin:{...observation.origin},cells:[...observation.cells]}));this.cavernProtected=new Set(s.cavernProtected??[]);this.disturbedTerrain=new Set(s.disturbedTerrain??[]);this.pieces=s.pieces.map(clonePiece);this.turn=s.turn;this.plane=s.plane;this.winner=s.winner;this.message="Move undone.";this.selectedId=s.selectedId;this.enPassantPawnId=s.enPassantPawnId;this.enPassantTarget=s.enPassantTarget&&{...s.enPassantTarget};this.pendingPromotionPieceId=s.pendingPromotionPieceId;this.nextId=s.nextId;this.lastFalls=[];this.lastTerrainChanges=[];this.lastPieceRemovals=[];return true;}
+  surfaceZ(x,y){for(let z=BOARD_HEIGHT-1;z>=0;z--)if(this.solidAt(x,y,z))return z;return -1;}
   predictedFall(p){if(this.selected?.kind===Kind.GENERAL||!TerrariumModel.isInside(p))return 0;const support=this.findSupportZ(p.x,p.y,p.z-1,this.selectedId);return Math.max(0,p.z-(support+1));}
 
   predictOutcome(target) {

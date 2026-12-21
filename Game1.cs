@@ -37,6 +37,7 @@ public sealed class Game1 : Game
 
     private const int WindowWidth = 1440;
     private const int WindowHeight = 900;
+    private const float MaximumCameraHeightOffset = TerrariumModel.BoardHeight - 9f;
     private const float BotMoveDelay = .45f;
     private readonly GraphicsDeviceManager _graphics;
     private readonly TerrariumModel _model = new();
@@ -44,6 +45,11 @@ public sealed class Game1 : Game
     private readonly List<FallVisual> _falls = new();
     private readonly List<TerrainBreakVisual> _terrainBreaks = new();
     private readonly List<PieceRemovalVisual> _pieceRemovals = new();
+    private TerrariumModel? _historyPosition;
+    private int _viewedMove;
+    private int _historyDirection;
+    private float _historyHeldSeconds;
+    private float _historyRepeatRemaining;
     private SpriteBatch _spriteBatch = null!;
     private SpriteFont _font = null!;
     private Texture2D _pixel = null!;
@@ -52,6 +58,7 @@ public sealed class Game1 : Game
     private WorldRenderer _world = null!;
     private MouseState _oldMouse;
     private KeyboardState _oldKeyboard;
+    private bool _showControls;
     private bool _showHelp;
     private bool _showBotMarks = true;
     private bool _depthFocus;
@@ -75,6 +82,20 @@ public sealed class Game1 : Game
     private MatchMode _matchMode = MatchMode.PlayerVsBot;
     private int _scoutPatternIndex;
     private readonly Dictionary<Keys, Side> _movementFilterOwners = new();
+    private static readonly Rectangle ControlsButton = new(1329, 27, 43, 38);
+    private static readonly Rectangle MinesButton = new(1090, 159, 282, 38);
+    private static readonly Rectangle HistoryButton = new(1090, 210, 157, 43);
+    private static readonly Rectangle PreviousMoveButton = new(1090, 210, 76, 43);
+    private static readonly Rectangle NextMoveButton = new(1171, 210, 76, 43);
+    private static readonly Rectangle RestartButton = new(1256, 210, 116, 43);
+    private static readonly Rectangle ControlsPanel = new(1076, 274, 310, 601);
+    private static readonly Rectangle MarksButton = new(1090, 603, 143, 30);
+    private static readonly Rectangle ScoutPatternButton = new(1090, 643, 186, 30);
+    private static readonly Rectangle ScanButton = new(1282, 643, 90, 30);
+    private static readonly Rectangle DepthFocusButton = new(1090, 719, 282, 30);
+    private static readonly Rectangle UndoButton = new(1090, 814, 135, 39);
+    private static readonly Rectangle RulesButton = new(1237, 814, 135, 39);
+    private static readonly Rectangle RulesBackButton = new(350, 726, 142, 37);
 
     private static readonly (Keys Key, Keys Numpad, string Label, MovementFilter Filter)[] MovementFilters =
     [
@@ -85,7 +106,7 @@ public sealed class Game1 : Game
     ];
     private readonly Rectangle[] _filterChips =
     {
-        new(1090, 238, 66, 44), new(1162, 238, 66, 44), new(1234, 238, 66, 44), new(1306, 238, 66, 44)
+        new(1090, 428, 66, 39), new(1162, 428, 66, 39), new(1234, 428, 66, 39), new(1306, 428, 66, 39)
     };
     private readonly Rectangle[] _promotionButtons =
     {
@@ -96,13 +117,14 @@ public sealed class Game1 : Game
         [PieceKind.Queen, PieceKind.Rook, PieceKind.Bishop, PieceKind.Knight, PieceKind.Trishop];
     private readonly Rectangle[] _modeButtons =
     {
-        new(1090, 826, 86, 25), new(1183, 826, 96, 25), new(1286, 826, 86, 25)
+        new(1090, 327, 86, 25), new(1183, 327, 96, 25), new(1286, 327, 86, 25)
     };
     private static readonly string[] ModeLabels = ["PVP", "PV BOT", "BOT V BOT"];
 
     private bool IsBotTurn => _matchMode == MatchMode.BotVsBot ||
                               _matchMode == MatchMode.PlayerVsBot && _model.Turn == Side.Black;
     private bool IsHumanTurn => !IsBotTurn;
+    private bool IsViewingHistory => _historyPosition is not null;
 
     public Game1()
     {
@@ -180,16 +202,7 @@ public sealed class Game1 : Game
                 removal.Applied = true;
                 _preImpactPieces?.RemoveAll(piece => piece.Id == removal.PieceId);
             }
-            if (_transitionElapsed >= _impactTime)
-            {
-                _preImpactTerrain = null;
-                _preImpactMines = null;
-                _preImpactClues = null;
-                _preImpactPieces = null;
-                _falls.Clear();
-                _terrainBreaks.Clear();
-                _pieceRemovals.Clear();
-            }
+            if (_transitionElapsed >= _impactTime) ClearTransition();
         }
 
         var keyboard = Keyboard.GetState();
@@ -197,10 +210,13 @@ public sealed class Game1 : Game
         if (Pressed(keyboard, Keys.Escape))
         {
             if (_showHelp) _showHelp = false;
+            else if (_showControls) _showControls = false;
+            else if (IsViewingHistory) ReturnToLivePosition();
             else Exit();
         }
-        if (Pressed(keyboard, Keys.H)) _showHelp = !_showHelp;
-        var promotionReady = _model.PendingPromotionPieceId is not null && IsHumanTurn && _preImpactTerrain is null;
+        if (Pressed(keyboard, Keys.H)) ToggleControls();
+        UpdateHistoryKeys(IsActive && !_showHelp ? keyboard : default, elapsed);
+        var promotionReady = !IsViewingHistory && _model.PendingPromotionPieceId is not null && IsHumanTurn && _preImpactTerrain is null;
         if (promotionReady)
         {
             if (Pressed(keyboard, Keys.Q)) CompletePromotion(PieceKind.Queen);
@@ -214,16 +230,17 @@ public sealed class Game1 : Game
         if (!promotionReady && Pressed(keyboard, Keys.M)) ToggleMinesweeper();
         if (!promotionReady && _model.MinesweeperEnabled && Pressed(keyboard, Keys.B))
             _showBotMarks = !_showBotMarks;
-        if (IsHumanTurn && _model.MinesweeperEnabled && Pressed(keyboard, Keys.X)) CycleScoutPattern();
-        if (IsHumanTurn && _model.MinesweeperEnabled && Pressed(keyboard, Keys.S)) Scout();
+        var canInteractWithBoard = !IsViewingHistory && !_showHelp && _preImpactTerrain is null && IsHumanTurn && !promotionReady;
+        if (canInteractWithBoard && _model.MinesweeperEnabled && Pressed(keyboard, Keys.X)) CycleScoutPattern();
+        if (canInteractWithBoard && _model.MinesweeperEnabled && Pressed(keyboard, Keys.S)) Scout();
         UpdateMovementFilters(keyboard);
         if (!promotionReady && Pressed(keyboard, Keys.Q)) _world.Yaw -= MathHelper.PiOver2;
         if (Pressed(keyboard, Keys.E)) _world.Yaw += MathHelper.PiOver2;
         if (keyboard.IsKeyDown(Keys.Up))
-            _world.HeightOffset = MathHelper.Clamp(_world.HeightOffset + elapsed * 4f, -7f, 7f);
+            _world.HeightOffset = MathHelper.Clamp(_world.HeightOffset + elapsed * 4f, -7f, MaximumCameraHeightOffset);
         if (keyboard.IsKeyDown(Keys.Down))
-            _world.HeightOffset = MathHelper.Clamp(_world.HeightOffset - elapsed * 4f, -7f, 7f);
-        if (IsHumanTurn && Pressed(keyboard, Keys.Tab))
+            _world.HeightOffset = MathHelper.Clamp(_world.HeightOffset - elapsed * 4f, -7f, MaximumCameraHeightOffset);
+        if (canInteractWithBoard && Pressed(keyboard, Keys.Tab))
             SelectNextPiece(keyboard.IsKeyDown(Keys.LeftShift) || keyboard.IsKeyDown(Keys.RightShift));
 
         if (mouse.MiddleButton == ButtonState.Pressed && _oldMouse.MiddleButton == ButtonState.Released)
@@ -231,7 +248,7 @@ public sealed class Game1 : Game
         var wheel = mouse.ScrollWheelValue - _oldMouse.ScrollWheelValue;
         if (wheel != 0)
         {
-            if (_depthFocus) _selectedDepth = Math.Clamp(_selectedDepth + Math.Sign(wheel), 0, 14);
+            if (_depthFocus) _selectedDepth = Math.Clamp(_selectedDepth + Math.Sign(wheel), 0, TerrariumModel.BoardHeight - 2);
             else _world.Zoom = MathHelper.Clamp(_world.Zoom * MathF.Pow(1.12f, Math.Sign(wheel)), .55f, 2.5f);
         }
         _world.LayerFocus = _depthFocus;
@@ -260,7 +277,7 @@ public sealed class Game1 : Game
         }
         if (mouse.LeftButton == ButtonState.Released && _oldMouse.LeftButton == ButtonState.Pressed)
         {
-            if (_leftPressArmed && !_cameraDragging && !_showHelp && _preImpactTerrain is null)
+            if (_leftPressArmed && !_cameraDragging)
                 HandleClick(mousePoint, IsSplitting(keyboard));
             _leftPressArmed = false;
             _cameraDragging = false;
@@ -276,6 +293,46 @@ public sealed class Game1 : Game
     }
 
     private bool Pressed(KeyboardState current, Keys key) => current.IsKeyDown(key) && !_oldKeyboard.IsKeyDown(key);
+
+    private void UpdateHistoryKeys(KeyboardState keyboard, float elapsed)
+    {
+        var direction = (keyboard.IsKeyDown(Keys.Right) ? 1 : 0) - (keyboard.IsKeyDown(Keys.Left) ? 1 : 0);
+        if (direction != _historyDirection)
+        {
+            _historyDirection = direction;
+            _historyHeldSeconds = 0;
+            _historyRepeatRemaining = .3f;
+            if (direction != 0) StepHistory(direction);
+            return;
+        }
+        if (direction == 0) return;
+
+        _historyHeldSeconds += elapsed;
+        _historyRepeatRemaining -= elapsed;
+        if (_historyRepeatRemaining > 0) return;
+        StepHistory(direction);
+        _historyRepeatRemaining = _historyHeldSeconds >= .85f ? .055f : .095f;
+    }
+
+    private void StepHistory(int direction)
+    {
+        var latest = _model.MoveCount;
+        var current = IsViewingHistory ? _viewedMove : latest;
+        var next = Math.Clamp(current + direction, 0, latest);
+        if (next == current) return;
+        if (next == latest)
+        {
+            ReturnToLivePosition();
+            return;
+        }
+
+        ClearTransition();
+        _movementFilterOwners.Clear();
+        _viewedMove = next;
+        _historyPosition = _model.HistoricalPosition(next);
+    }
+
+    private void ReturnToLivePosition() => _historyPosition = null;
 
     private void UpdateMovementFilters(KeyboardState keyboard)
     {
@@ -294,7 +351,7 @@ public sealed class Game1 : Game
     private void UpdateMovementFilterKey(KeyboardState keyboard, Keys key)
     {
         if (!keyboard.IsKeyDown(key)) _movementFilterOwners.Remove(key);
-        else if (Pressed(keyboard, key) && IsHumanTurn && !_showHelp && _model.PendingPromotionPieceId is null)
+        else if (Pressed(keyboard, key) && !IsViewingHistory && IsHumanTurn && !_showHelp && _model.PendingPromotionPieceId is null)
             _movementFilterOwners[key] = _model.Turn;
     }
 
@@ -334,6 +391,7 @@ public sealed class Game1 : Game
         _matchMode = MatchMode.PlayerVsBot;
         _model.Reset();
         _movementFilterOwners.Clear();
+        ReturnToLivePosition();
         _positionVersion++;
         _botDelayRemaining = BotMoveDelay;
         _botMoveUnavailable = false;
@@ -344,6 +402,7 @@ public sealed class Game1 : Game
     {
         _model.SetMinesweeperEnabled(!_model.MinesweeperEnabled);
         _movementFilterOwners.Clear();
+        ReturnToLivePosition();
         _positionVersion++; _botDelayRemaining = BotMoveDelay; _botMoveUnavailable = false; _scoutPatternIndex = 0; ClearTransition();
     }
 
@@ -364,7 +423,7 @@ public sealed class Game1 : Game
 
     private void SetMatchMode(MatchMode mode)
     {
-        if (_matchMode == mode) return;
+        if (IsViewingHistory || _matchMode == mode) return;
         _matchMode = mode;
         _movementFilterOwners.Clear();
         // Changing who controls each side must not alter the board or history.
@@ -378,7 +437,7 @@ public sealed class Game1 : Game
 
     private void Undo()
     {
-        if (!_model.Undo()) return;
+        if (IsViewingHistory || !_model.Undo()) return;
 
         // From the player's turn, undo both the bot reply and the player's
         // preceding move. During the bot's delay, a single undo is sufficient.
@@ -411,6 +470,7 @@ public sealed class Game1 : Game
 
     private void UpdateBot(float elapsed)
     {
+        if (IsViewingHistory || _showHelp || _preImpactTerrain is not null) return;
         if (_botSearch is not null)
         {
             if (!_botSearch.IsCompleted) return;
@@ -455,7 +515,7 @@ public sealed class Game1 : Game
             _botMoveUnavailable = false;
             return;
         }
-        if (_showHelp || _preImpactTerrain is not null || _botMoveUnavailable) return;
+        if (_botMoveUnavailable) return;
 
         _botDelayRemaining -= elapsed;
         if (_botDelayRemaining > 0) return;
@@ -497,21 +557,28 @@ public sealed class Game1 : Game
     private bool IsSplitting(KeyboardState keyboard) => TerrariumModel.CanSplit(_model.Selected) &&
         (keyboard.IsKeyDown(Keys.LeftShift) || keyboard.IsKeyDown(Keys.RightShift));
 
+    private void ToggleControls()
+    {
+        if (_showHelp) _showHelp = false;
+        else _showControls = !_showControls;
+    }
+
     private void HandleClick(Point point, bool split)
     {
-        for (var i = 0; i < _modeButtons.Length; i++)
+        if (_showHelp)
         {
-            if (!_modeButtons[i].Contains(point)) continue;
-            SetMatchMode((MatchMode)i);
+            if (RulesBackButton.Contains(point)) _showHelp = false;
             return;
         }
-        if (_model.MinesweeperEnabled && new Rectangle(1090, 110, 116, 25).Contains(point))
+        if (ControlsButton.Contains(point)) { ToggleControls(); return; }
+        if (IsViewingHistory)
         {
-            _showBotMarks = !_showBotMarks;
-            return;
+            if (PreviousMoveButton.Contains(point)) { StepHistory(-1); return; }
+            if (NextMoveButton.Contains(point)) { StepHistory(1); return; }
         }
-        if (new Rectangle(1214, 110, 158, 25).Contains(point)) { ToggleMinesweeper(); return; }
-        if (_model.PendingPromotionPieceId is not null && _preImpactTerrain is null)
+        else if (HistoryButton.Contains(point)) { StepHistory(-1); return; }
+        if (_preImpactTerrain is not null) return;
+        if (!IsViewingHistory && _model.PendingPromotionPieceId is not null)
         {
             for (var i = 0; i < _promotionButtons.Length; i++)
             {
@@ -521,14 +588,11 @@ public sealed class Game1 : Game
             }
             return;
         }
-        if (new Rectangle(1090, 774, 135, 43).Contains(point)) { Undo(); return; }
-        if (new Rectangle(1237, 774, 135, 43).Contains(point)) { ResetGame(); return; }
-        if (new Rectangle(1330, 26, 42, 34).Contains(point)) { _showHelp = true; return; }
-        if (_model.MinesweeperEnabled && new Rectangle(1090, 462, 186, 22).Contains(point)) { CycleScoutPattern(); return; }
-        if (_model.MinesweeperEnabled && new Rectangle(1282, 462, 90, 22).Contains(point)) { Scout(); return; }
+        if (MinesButton.Contains(point)) { ToggleMinesweeper(); return; }
+        if (RestartButton.Contains(point)) { ResetGame(); return; }
+        if (_showControls && ControlsPanel.Contains(point)) { HandleControlsClick(point); return; }
 
-        if (!IsHumanTurn) return;
-        if (point.X >= 1050) return;
+        if (IsViewingHistory || !IsHumanTurn || point.X is < 0 or >= 1050) return;
 
         if (_model.Selected is not null)
         {
@@ -563,15 +627,34 @@ public sealed class Game1 : Game
         else if (!TryToggleCellMark(clickedCell, false)) _model.ClearSelection();
     }
 
+    private void HandleControlsClick(Point point)
+    {
+        for (var i = 0; i < _modeButtons.Length; i++)
+        {
+            if (!_modeButtons[i].Contains(point)) continue;
+            SetMatchMode((MatchMode)i);
+            return;
+        }
+        if (UndoButton.Contains(point)) Undo();
+        else if (DepthFocusButton.Contains(point)) _depthFocus = !_depthFocus;
+        else if (RulesButton.Contains(point)) _showHelp = true;
+        else if (_model.MinesweeperEnabled)
+        {
+            if (MarksButton.Contains(point)) _showBotMarks = !_showBotMarks;
+            else if (!IsViewingHistory && IsHumanTurn && ScoutPatternButton.Contains(point)) CycleScoutPattern();
+            else if (!IsViewingHistory && IsHumanTurn && ScanButton.Contains(point)) Scout();
+        }
+    }
+
     private (ChessPiece Piece, float Distance)? FindClickedPiece(Point point) =>
         _world.PickPiece(point.ToVector2(), _model.Pieces);
 
     private void HandleRightClick(Point point)
     {
+        if (IsViewingHistory || _showHelp || _preImpactTerrain is not null || point.X is < 0 or >= 1050 || !IsHumanTurn) return;
         var clickedPiece = FindClickedPiece(point);
         var clickedCell = FindClickedCell(point);
-        if (_showHelp || _preImpactTerrain is not null || point.X is < 0 or >= 1050 || !IsHumanTurn ||
-            clickedPiece is { } pieceHit && (clickedCell is null || pieceHit.Distance < clickedCell.Value.Distance) ||
+        if (clickedPiece is { } pieceHit && (clickedCell is null || pieceHit.Distance < clickedCell.Value.Distance) ||
             !TryToggleCellMark(clickedCell, true))
             _model.ClearSelection();
     }
@@ -695,6 +778,10 @@ public sealed class Game1 : Game
 
     private List<RenderPiece> RenderPieces()
     {
+        if (_historyPosition is { } historicalPosition)
+            return historicalPosition.Pieces.Select(piece => new RenderPiece(piece,
+                new Vector3(piece.Position.X, piece.Position.Y, piece.Position.Z), 1f)).ToList();
+
         var result = new List<RenderPiece>();
         foreach (var piece in _model.Pieces)
         {
@@ -733,8 +820,8 @@ public sealed class Game1 : Game
         DrawBackdrop();
         var split = IsSplitting(_oldKeyboard);
         var filter = ActiveMovementFilter();
-        var legalMoves = _preImpactTerrain is null && IsHumanTurn ? _model.MoveOptions(filter, split) : Array.Empty<MoveOption>();
-        _world.Draw(_model, _preImpactTerrain, _preImpactMines, _preImpactClues,
+        var legalMoves = !IsViewingHistory && _preImpactTerrain is null && IsHumanTurn ? _model.MoveOptions(filter, split) : Array.Empty<MoveOption>();
+        _world.Draw(_historyPosition ?? _model, _preImpactTerrain, _preImpactMines, _preImpactClues,
             RenderPieces(), legalMoves, _showBotMarks);
         DrawInterface(split, filter);
 
@@ -818,64 +905,76 @@ public sealed class Game1 : Game
     private void DrawInterface(bool split, MovementFilter filter)
     {
         _spriteBatch.Begin(samplerState: SamplerState.PointClamp);
-        DrawWorldLabels();
         DrawText("TERRARIUM", new Vector2(1090, 27), new Color(82, 241, 216), .88f);
         DrawText("GLADIATORS", new Vector2(1090, 58), new Color(236, 226, 200), .88f);
-        DrawText($"TRUE 3D / {_world.ElevationDegrees:00}° / ZOOM {_world.Zoom * 100:000}%", new Vector2(1092, 94), new Color(110, 145, 151), .43f);
-        if (_model.MinesweeperEnabled)
-            DrawSmallButton(new Rectangle(1090, 110, 116, 25), $"B  MARKS: {(_showBotMarks ? "ON" : "OFF")}");
-        DrawSmallButton(new Rectangle(1214, 110, 158, 25), $"M  MINES: {(_model.MinesweeperEnabled ? "ON" : "OFF")}");
-        DrawText("?", new Vector2(1343, 31), new Color(113, 220, 209), .82f);
+        DrawSmallButton(ControlsButton, _showControls ? "X" : "...");
 
-        var sideColor = _model.Turn == Side.White ? new Color(238, 224, 191) : new Color(239, 98, 118);
-        var headline = _model.Winner is not null
-            ? $"{_model.Winner.Value.ToString().ToUpper()} WINS"
-            : IsBotTurn ? $"{_model.Turn.ToString().ToUpper()} BOT THINKING" : $"{_model.Turn.ToString().ToUpper()} TO MOVE";
-        DrawText(headline, new Vector2(1090, 148), sideColor, .78f);
-        var selection = _model.Selected switch
+        var shownPosition = _historyPosition ?? _model;
+        var sideColor = shownPosition.Turn == Side.White ? new Color(238, 224, 191) : new Color(239, 98, 118);
+        var headline = shownPosition.Winner is { } winner
+            ? $"{winner.ToString().ToUpper()} WINS"
+            : $"{shownPosition.Turn.ToString().ToUpper()} {(!IsViewingHistory && IsBotTurn ? "BOT THINKING" : "TO MOVE")}";
+        DrawText(headline, new Vector2(1090, 110), sideColor, .78f);
+        DrawSmallButton(MinesButton, $"MINESWEEPER: {(_model.MinesweeperEnabled ? "ON" : "OFF")}");
+        if (IsViewingHistory)
+        {
+            DrawSmallButton(PreviousMoveButton, "BACK", _viewedMove > 0);
+            DrawSmallButton(NextMoveButton, _viewedMove + 1 == _model.MoveCount ? "LIVE" : "NEXT");
+            DrawText($"MOVE {_viewedMove} / {_model.MoveCount}", new Vector2(1090, 258), new Color(119, 150, 155), .40f);
+        }
+        else DrawSmallButton(HistoryButton, "MOVE HISTORY", _model.MoveCount > 0);
+        DrawSmallButton(RestartButton, "RESTART");
+
+        if (_showControls) DrawControlsPanel(split, filter);
+        if (_showHelp) DrawHelpOverlay();
+        else if (!IsViewingHistory && _model.PendingPromotionPieceId is not null && _preImpactTerrain is null) DrawPromotionOverlay();
+        _spriteBatch.End();
+    }
+
+    private void DrawControlsPanel(bool split, MovementFilter filter)
+    {
+        DrawPanel(ControlsPanel);
+        var muted = new Color(119, 150, 155);
+        DrawText("GAME CONTROLS", new Vector2(1090, 294), new Color(82, 241, 216), .61f);
+        for (var i = 0; i < _modeButtons.Length; i++)
+            DrawModeButton(_modeButtons[i], ModeLabels[i], (int)_matchMode == i);
+
+        var selection = (_historyPosition ?? _model).Selected switch
         {
             null => "No piece selected",
             { Kind: PieceKind.General } general =>
                 $"General {TerrariumModel.GeneralComponentId(general.GeneralComponents)}{(general.Promoted ? " / LOCKED" : "")}  ·  {TerrariumModel.CellName(general.Position)}",
             var piece => $"{piece.Kind}{(piece.Promoted ? " / TRUE 3D" : piece.PawnOrigin ? " / RETURN HOME" : "")}  ·  {TerrariumModel.CellName(piece.Position)}"
         };
-        DrawText(selection, new Vector2(1090, 183), new Color(139, 170, 173), .55f);
+        DrawText(selection, new Vector2(1090, 372), new Color(139, 170, 173), .55f);
 
-        DrawText("MOVE FILTERS (HOLD)", new Vector2(1090, 211), new Color(104, 137, 145), .48f);
-        if (TerrariumModel.CanSplit(_model.Selected))
-            DrawText(split ? "CHOOSE SPLIT DESTINATION" : "SHIFT-CLICK TO SPLIT", new Vector2(1221, 213),
+        DrawText("MOVE FILTERS (HOLD)", new Vector2(1090, 401), muted, .48f);
+        if (!IsViewingHistory && TerrariumModel.CanSplit(_model.Selected))
+            DrawText(split ? "CHOOSE SPLIT DESTINATION" : "SHIFT-CLICK TO SPLIT", new Vector2(1221, 403),
                 split ? new Color(82, 241, 216) : new Color(129, 162, 167), .40f);
         for (var i = 0; i < MovementFilters.Length; i++)
             DrawFilterChip(_filterChips[i], MovementFilters[i].Label, filter.HasFlag(MovementFilters[i].Filter), i + 1);
-        DrawText("TEAL safe   ·   YELLOW crater/dig   ·   RED fatal", new Vector2(1090, 291), new Color(111, 145, 149), .39f);
+        DrawText("TEAL safe   ·   YELLOW crater/dig   ·   RED fatal", new Vector2(1090, 479), muted, .39f);
 
-        DrawText("FIELD REPORT", new Vector2(1090, 314), new Color(104, 137, 145), .48f);
-        DrawPanel(new Rectangle(1090, 341, 282, 114));
-        DrawWrapped(_model.Message, new Rectangle(1105, 355, 252, 86), new Color(206, 214, 202), .53f, 19);
-        if (_model.MinesweeperEnabled && ScoutPatterns.Count > 0)
+        var status = IsViewingHistory ? "Press or hold Left and Right to browse moves. Esc returns to the live position." : _model.Message;
+        DrawWrapped(status, new Rectangle(1090, 514, 282, 82), new Color(206, 214, 202), .53f, 19);
+        if (_model.MinesweeperEnabled)
         {
-            _scoutPatternIndex %= ScoutPatterns.Count;
-            DrawSmallButton(new Rectangle(1090, 462, 186, 22), $"X  {ScoutPatterns[_scoutPatternIndex].ToUpper()}");
-            DrawSmallButton(new Rectangle(1282, 462, 90, 22), "S  SCAN");
+            DrawSmallButton(MarksButton, $"B  MARKS: {(_showBotMarks ? "ON" : "OFF")}");
+            var patterns = IsViewingHistory ? Array.Empty<string>() : ScoutPatterns;
+            if (patterns.Count > 0)
+            {
+                DrawSmallButton(ScoutPatternButton, $"X  {patterns[_scoutPatternIndex % patterns.Count].ToUpper()}");
+                DrawSmallButton(ScanButton, "S  SCAN");
+            }
         }
 
-        DrawText("ARENA PROTOCOL", new Vector2(1090, 489), new Color(104, 137, 145), .48f);
-        DrawRule(new Vector2(1090, 523), new Color(83, 241, 211), "0–1 CELL DROP", "Safe landing · pieces may stack");
-        DrawRule(new Vector2(1090, 581), new Color(255, 99, 92), "2+ CELL DROP", "Impact crushes terrain or piece");
-        DrawRule(new Vector2(1090, 639), new Color(242, 179, 87), "4+ / TERRAIN", "Fatal unless a piece breaks the fall");
-
-        DrawText("Drag X: orbit   ·   Drag Y: −90°–90°", new Vector2(1090, 696), new Color(119, 150, 155), .40f);
-        DrawText(_depthFocus ? $"MB  LAYER FOCUS: Z{_selectedDepth:00}–{_selectedDepth + 1:00}" : "MB  LAYER FOCUS: OFF", new Vector2(1090, 720), _depthFocus ? new Color(82, 241, 216) : new Color(119, 150, 155), .48f);
-        DrawText(_depthFocus ? "Wheel  select depth   ·   H  rules" : "Wheel  zoom   ·   H  rules", new Vector2(1090, 744), new Color(119, 150, 155), .43f);
-        DrawSmallButton(new Rectangle(1090, 774, 135, 43), "U  UNDO");
-        DrawSmallButton(new Rectangle(1237, 774, 135, 43), "R  RESTART");
-        for (var i = 0; i < _modeButtons.Length; i++)
-            DrawModeButton(_modeButtons[i], ModeLabels[i], (int)_matchMode == i);
-        DrawText(_model.MinesweeperEnabled ? "Empty cell: LMB safe · RMB flag" : "Right-click to deselect  ·  Esc to quit", new Vector2(1090, 861), new Color(74, 104, 111), .43f);
-
-        if (_showHelp) DrawHelpOverlay();
-        else if (_model.PendingPromotionPieceId is not null && _preImpactTerrain is null) DrawPromotionOverlay();
-        _spriteBatch.End();
+        DrawText($"CAMERA  {_world.ElevationDegrees:00}°   ·   ZOOM {_world.Zoom * 100:000}%", new Vector2(1090, 689), muted, .43f);
+        DrawSmallButton(DepthFocusButton, _depthFocus ? $"LAYER FOCUS: Z{_selectedDepth:00}–{_selectedDepth + 1:00}" : "LAYER FOCUS: OFF");
+        DrawText(_depthFocus ? "Wheel to select depth" : "Drag to orbit · Wheel to zoom", new Vector2(1090, 756), muted, .43f);
+        DrawText(_model.MinesweeperEnabled ? "Empty cell: LMB safe · RMB flag" : "Right-click to deselect", new Vector2(1090, 779), muted, .43f);
+        DrawSmallButton(UndoButton, "U  UNDO", !IsViewingHistory && _model.MoveCount > 0);
+        DrawSmallButton(RulesButton, "RULES");
     }
 
     private void DrawPromotionOverlay()
@@ -898,22 +997,13 @@ public sealed class Game1 : Game
         DrawText("Keyboard: Q  R  B  N  T", new Vector2(390, 561), new Color(112, 150, 153), .48f);
     }
 
-    private void DrawWorldLabels()
-    {
-        if (_depthFocus)
-        {
-            var at = _world.Project(new Vector3(7.7f, 7.7f, _selectedDepth + 1.05f));
-            DrawText($"Z{_selectedDepth:00}–{_selectedDepth + 1:00}", at, new Color(94, 255, 229), .55f);
-        }
-    }
-
     private void DrawHelpOverlay()
     {
         _spriteBatch.Draw(_pixel, new Rectangle(0, 0, WindowWidth, WindowHeight), new Color(2, 5, 11, 225));
         var panel = new Rectangle(290, 120, 860, 660);
         _spriteBatch.Draw(_pixel, panel, new Color(16, 25, 39)); Border(panel, new Color(72, 224, 207), 2);
         DrawText("THE TERRARIUM IN TRUE 3D", new Vector2(350, 171), new Color(82, 241, 216), 1.05f);
-        DrawText("The perspective camera starts at 45° with adjustable orbit, elevation, Z, and zoom.", new Vector2(350, 213), new Color(175, 192, 188), .56f);
+        DrawText("0–1 cell drop: safe · 2+ cells: impact · 4+ cells onto terrain: fatal", new Vector2(350, 213), new Color(175, 192, 188), .56f);
         DrawHelpStep(1, 350, 267, "SELECT AND FILTER", "Click a piece to see all its moves. Hold 1/2/3 for planes or 4 for true 3D.");
         DrawHelpStep(2, 350, 340, "MOVE THE CAMERA", "Drag X/Y to orbit, use Up / Down to shift Z, and scroll outside layer focus to zoom.");
         DrawHelpStep(3, 350, 413, "ISOLATE DEPTH", "Middle-click, then scroll through adjacent two-layer windows. Other layers are hidden.");
@@ -922,7 +1012,8 @@ public sealed class Game1 : Game
         DrawHelpStep(5, 350, 559, "CUSHION IMPACT", "Floating Generals can sink on impact. Each absorbs three cells of fall damage.");
         DrawHelpStep(6, 350, 632, "COMBINE AND PROMOTE", "Move onto a disjoint ally to merge. Shift-click a move to split off its component.");
         DrawText("At the enemy back rank one component advances and locks into 1-1-1.", new Vector2(417, 679), new Color(143, 165, 166), .49f);
-        DrawText("Press H / Esc to return", new Vector2(350, 726), new Color(233, 222, 194), .58f);
+        DrawSmallButton(RulesBackButton, "BACK / ESC");
+        DrawText("Press or hold Left and Right to browse move history.", new Vector2(515, 734), new Color(143, 165, 166), .49f);
     }
 
     private void DrawHelpStep(int number, int x, int y, string title, string body)
@@ -941,10 +1032,13 @@ public sealed class Game1 : Game
         DrawText(key.ToString(), new Vector2(rect.Right - 18, rect.Y + 5), new Color(96, 129, 135), .36f);
     }
 
-    private void DrawSmallButton(Rectangle rect, string label)
+    private void DrawSmallButton(Rectangle rect, string label, bool enabled = true)
     {
-        _spriteBatch.Draw(_pixel, rect, new Color(24, 37, 51)); Border(rect, new Color(56, 86, 94), 1);
-        DrawText(label, new Vector2(rect.X + 18, rect.Y + 12), new Color(179, 197, 194), .52f);
+        _spriteBatch.Draw(_pixel, rect, enabled ? new Color(24, 37, 51) : new Color(17, 25, 36));
+        Border(rect, enabled ? new Color(56, 86, 94) : new Color(40, 58, 67), 1);
+        const float scale = .52f;
+        DrawText(label, new Vector2(rect.X + 12, rect.Center.Y - _font.LineSpacing * scale / 2),
+            enabled ? new Color(179, 197, 194) : new Color(105, 125, 130), scale);
     }
 
     private void DrawModeButton(Rectangle rect, string label, bool active)
@@ -957,12 +1051,6 @@ public sealed class Game1 : Game
     }
 
     private void DrawPanel(Rectangle rect) { _spriteBatch.Draw(_pixel, rect, new Color(9, 15, 25)); Border(rect, new Color(42, 72, 80), 1); }
-
-    private void DrawRule(Vector2 at, Color color, string title, string body)
-    {
-        _spriteBatch.Draw(_pixel, new Rectangle((int)at.X, (int)at.Y + 3, 4, 39), color);
-        DrawText(title, at + new Vector2(16, 0), color, .53f); DrawText(body, at + new Vector2(16, 23), new Color(132, 157, 159), .46f);
-    }
 
     private void DrawWrapped(string text, Rectangle area, Color color, float scale, int lineHeight)
     {

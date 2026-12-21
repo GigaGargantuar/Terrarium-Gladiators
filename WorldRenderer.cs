@@ -10,6 +10,9 @@ public readonly record struct RenderPiece(ChessPiece Piece, Vector3 Position, fl
 
 public sealed class WorldRenderer : IDisposable
 {
+    private const float GeneralHalfSize = .31f;
+    private const float GeneralRailWidth = .06f;
+
     private readonly record struct Triangle(VertexPositionColor A, VertexPositionColor B, VertexPositionColor C, Vector3 Center);
 
     private readonly GraphicsDevice _graphics;
@@ -30,7 +33,7 @@ public sealed class WorldRenderer : IDisposable
     public float CameraZ => _cameraPosition.Z;
     public bool LayerFocus { get; set; }
     public int FocusLayer { get; set; } = 8;
-    private int FocusStart => Math.Clamp(FocusLayer, 0, 14);
+    private int FocusStart => Math.Clamp(FocusLayer, 0, TerrariumModel.BoardHeight - 2);
     private bool InFocusWindow(int z) => z >= FocusStart && z <= FocusStart + 1;
 
     public WorldRenderer(GraphicsDevice graphics)
@@ -99,7 +102,9 @@ public sealed class WorldRenderer : IDisposable
         Int3? best = null;
         var bestDistance = float.MaxValue;
 
-        for (var x = 0; x < 8; x++) for (var y = 0; y < 8; y++) for (var z = 0; z < 16; z++)
+        for (var x = 0; x < TerrariumModel.BoardSide; x++)
+        for (var y = 0; y < TerrariumModel.BoardSide; y++)
+        for (var z = 0; z < TerrariumModel.BoardHeight; z++)
         {
             var cell = new Int3(x, y, z);
             if (!RenderedSolid(solids, x, y, z) || occupied.Contains(cell)) continue;
@@ -128,7 +133,9 @@ public sealed class WorldRenderer : IDisposable
         var bestDistance = float.MaxValue;
         foreach (var piece in pieces)
         {
-            var distance = RayCylinderDistance(origin, direction, piece.Position, .22f, .9f);
+            var distance = piece.Kind == PieceKind.General
+                ? RayGeneralDistance(origin, direction, piece.Position)
+                : RayCylinderDistance(origin, direction, piece.Position, .22f, .9f);
             if (distance >= bestDistance) continue;
             best = piece;
             bestDistance = distance;
@@ -141,6 +148,14 @@ public sealed class WorldRenderer : IDisposable
         var near = _worldViewport.Unproject(new Vector3(screen, 0f), _projection, _view, Matrix.Identity);
         var far = _worldViewport.Unproject(new Vector3(screen, 1f), _projection, _view, Matrix.Identity);
         return (_cameraPosition, Vector3.Normalize(far - near));
+    }
+
+    private static float RayGeneralDistance(Vector3 origin, Vector3 direction, Int3 position)
+    {
+        var center = new Vector3(position.X, position.Y, position.Z + .5f);
+        var extent = new Vector3(GeneralHalfSize + .06f);
+        var bounds = new BoundingBox(center - extent, center + extent);
+        return new Ray(origin, direction).Intersects(bounds) ?? float.MaxValue;
     }
 
     private static float RayCylinderDistance(Vector3 origin, Vector3 direction, Int3 position,
@@ -204,9 +219,9 @@ public sealed class WorldRenderer : IDisposable
     {
         if (!LayerFocus)
         {
-            for (var x = 0; x < 8; x++)
-            for (var y = 0; y < 8; y++)
-            for (var z = 0; z < 16; z++)
+            for (var x = 0; x < TerrariumModel.BoardSide; x++)
+            for (var y = 0; y < TerrariumModel.BoardSide; y++)
+            for (var z = 0; z < TerrariumModel.BoardHeight; z++)
             {
                 if (!solids[x, y, z]) continue;
                 AddExposedCube(solids, x, y, z, 1f, false);
@@ -215,12 +230,12 @@ public sealed class WorldRenderer : IDisposable
         }
 
         // Layer focus is true isolation: only the chosen Z slice is rendered.
-        for (var x = 0; x < 8; x++)
-        for (var y = 0; y < 8; y++)
-        for (var z = 0; z < 16; z++)
+        for (var x = 0; x < TerrariumModel.BoardSide; x++)
+        for (var y = 0; y < TerrariumModel.BoardSide; y++)
+        for (var z = FocusStart; z <= FocusStart + 1; z++)
         {
             if (!solids[x, y, z]) continue;
-            if (InFocusWindow(z)) AddSliceCube(solids, x, y, z);
+            AddSliceCube(solids, x, y, z);
         }
     }
 
@@ -402,7 +417,7 @@ public sealed class WorldRenderer : IDisposable
 
     private static int? ClueAt(Int3 cell, bool[,,] mines)
     {
-        if (cell.X is < -1 or > 8 || cell.Y is < -1 or > 8 || cell.Z is < -1 or > 16 || MineAt(cell, mines)) return null;
+        if (!TerrariumModel.IsInClueVolume(cell) || MineAt(cell, mines)) return null;
         var count = 0;
         for (var dx = -1; dx <= 1; dx++) for (var dy = -1; dy <= 1; dy++) for (var dz = -1; dz <= 1; dz++)
             if (MineAt(cell + new Int3(dx, dy, dz), mines)) count++;
@@ -485,29 +500,7 @@ public sealed class WorldRenderer : IDisposable
 
         if (p.Kind == PieceKind.General)
         {
-            var rim = at + new Vector3(0, 0, .40f);
-            AddCone(rim, .32f, .17f, 16, body, transparent);
-            AddCone(rim, .32f, .25f, 16, dark, transparent, Matrix.CreateRotationX(MathF.PI));
-            AddRing(rim, .39f, .07f, 20, trim, transparent);
-            for (var i = 0; i < 3; i++)
-            {
-                var angle = i * MathHelper.TwoPi / 3f;
-                var component = (GeneralComponent)(1 << (2 - i));
-                var pip = rim + new Vector3(MathF.Cos(angle) * .19f, MathF.Sin(angle) * .19f, .12f);
-                AddSphere(pip, .075f, 8, 6, p.GeneralComponents.HasFlag(component) ? trim : dark, transparent);
-            }
-            if (p.Promoted)
-            {
-                var gold = ApplyOpacity(new Color(255, 205, 112), opacity);
-                var generalCrown = rim + new Vector3(0, 0, .24f);
-                AddRing(generalCrown, .16f, .045f, 12, gold, transparent);
-                for (var i = 0; i < 3; i++)
-                {
-                    var angle = i * MathHelper.TwoPi / 3f;
-                    AddBox(generalCrown + new Vector3(MathF.Cos(angle) * .12f, MathF.Sin(angle) * .12f, .035f),
-                        new Vector3(.06f, .06f, .10f), gold, transparent);
-                }
-            }
+            BuildGeneral(rendered, body, trim, transparent);
             return;
         }
 
@@ -562,6 +555,43 @@ public sealed class WorldRenderer : IDisposable
         }
     }
 
+    private void BuildGeneral(RenderPiece rendered, Color body, Color sideTint, bool transparent)
+    {
+        var piece = rendered.Piece;
+        var center = rendered.Position + Vector3.UnitZ * .5f;
+        var frame = ApplyOpacity(piece.Side == Side.White ? new Color(74, 133, 138) : new Color(146, 78, 96),
+            rendered.Opacity);
+        var marker = piece.Promoted ? ApplyOpacity(new Color(255, 204, 104), rendered.Opacity) : sideTint;
+        var fill = piece.Side == Side.White ? body : ApplyOpacity(new Color(60, 70, 87), rendered.Opacity);
+        AddBox(center, new Vector3(.61f), fill, transparent);
+        const float railLength = GeneralHalfSize * 2 + GeneralRailWidth;
+        for (var first = -1; first <= 1; first += 2)
+        for (var second = -1; second <= 1; second += 2)
+        {
+            var a = first * GeneralHalfSize;
+            var b = second * GeneralHalfSize;
+            AddBox(center + new Vector3(0, a, b), new Vector3(railLength, GeneralRailWidth, GeneralRailWidth), frame, transparent);
+            AddBox(center + new Vector3(a, 0, b), new Vector3(GeneralRailWidth, railLength, GeneralRailWidth), frame, transparent);
+            AddBox(center + new Vector3(a, b, 0), new Vector3(GeneralRailWidth, GeneralRailWidth, railLength), frame, transparent);
+        }
+
+        foreach (var (offset, component) in TerrariumModel.GeneralSteps)
+        {
+            if (!piece.GeneralComponents.HasFlag(component)) continue;
+            var markerSize = component switch
+            {
+                GeneralComponent.SpaceDiagonal => new Vector3(.108f),
+                GeneralComponent.PlaneDiagonal => new Vector3(offset.X == 0 ? .132f : .085f,
+                    offset.Y == 0 ? .132f : .085f, offset.Z == 0 ? .132f : .085f),
+                _ => new Vector3(offset.X != 0 ? .055f : .132f,
+                    offset.Y != 0 ? .055f : .132f, offset.Z != 0 ? .055f : .132f)
+            };
+            var markerDistance = component == GeneralComponent.Orthogonal ? GeneralHalfSize + .012f : GeneralHalfSize;
+            var markerCenter = center + new Vector3(offset.X, offset.Y, offset.Z) * markerDistance;
+            AddBox(markerCenter, markerSize, marker, transparent);
+        }
+    }
+
     private enum Face { Top, Bottom, East, West, North, South }
 
     private void AddCellFace(int x, int y, int z, Face face, Color color, bool transparent)
@@ -580,7 +610,7 @@ public sealed class WorldRenderer : IDisposable
     }
 
     private static bool Solid(bool[,,] solids, int x, int y, int z) =>
-        x is >= 0 and < 8 && y is >= 0 and < 8 && z is >= 0 and < 16 && solids[x, y, z];
+        TerrariumModel.IsInside(new Int3(x, y, z)) && solids[x, y, z];
 
     private static Color TerrainColor(int x, int y, int z, float shade, float opacity)
     {

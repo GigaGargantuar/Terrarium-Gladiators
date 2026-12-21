@@ -1,8 +1,8 @@
 # Terrarium Gladiators
 
-A local single-player isometric chess prototype built with MonoGame. The board is an
-8×8×16 play space: an 8×8×8 destructible cube occupies the lower half, and the
-standard chess position begins on its top face at Z8.
+A local single-player isometric chess prototype built with MonoGame. The 8×8×24
+arena runs from Z0 to Z23. An 8×8×8 destructible cube occupies the bottom eight
+layers, and the standard chess position begins on its top face at Z8.
 Eight floating Generals per side defend each back rank.
 
 ## Browser / GitHub Pages edition
@@ -58,6 +58,10 @@ dotnet run
 ```
 
 Click a piece to show all legal moves, then click a highlighted destination.
+Open **Controls** for play modes, board settings, move details, and rules.
+**Move History** opens the previous position. Use **Left** or **Right** to step
+one move at a time, or hold either key to step faster. Continue playing from the
+latest position or return to it with **Esc**.
 In the desktop app, choose same-device PvP, Player vs Bot (White player), or Bot
 vs Bot from the mode selector. The browser edition also offers P2P Multiplayer,
 described above. The bot searches one reply deep, evaluates material and piece
@@ -97,16 +101,16 @@ a safe landing.
 - Middle mouse button: toggle two-layer focus
 - Mouse wheel outside layer focus: zoom the perspective camera in or out
 - Mouse wheel while layer focus is active: select adjacent windows from Z0–Z1
-  through Z14–Z15; every other terrain layer is hidden. Chess pieces remain
+  through Z22–Z23; every other terrain layer is hidden. Chess pieces remain
   fully visible on every layer, and legal destinations remain visible.
 - `Tab` / `Shift+Tab`: cycle through the current player's pieces
 - Hold `Shift` while choosing a compound General's destination to send one component.
   The browser edition also has a **Split General** toggle.
 - `U`: undo
 - `R`: restart
-- `H`: rules overlay
+- `H`: open or close Game Controls. Choose **Rules** to open the rules overlay.
 - Right-click: deselect
-- `Esc`: close rules or quit
+- `Esc`: close rules or Game Controls. On the board, it deselects in the browser and quits on desktop.
 
 ## Implemented rules
 
@@ -114,6 +118,9 @@ a safe landing.
 - Each home rank has a General at Z10 above every starting piece. Above the king
   and queen the mask is `1-1-1`. Above bishops it is orthogonal (`0-0-1`), above
   knights it is plane-diagonal (`0-1-0`), and above rooks it is space-diagonal (`1-0-0`).
+- Each General is a solid cube with thick edges. Its corner markers show space
+  diagonals, edge markers show plane diagonals, and face markers show orthogonal steps.
+  Promoted Generals have gold markers.
 - Generals float and can step one cell in each direction allowed by their mask,
   across all movement planes. They can excavate and enter a solid cell one step
   away in any enabled direction, including downward. Move into a friendly General
@@ -152,7 +159,7 @@ a safe landing.
 - The opt-in Minesweeper addon generates a fresh randomized minefield with 90
   mines—20% of the 448 eligible cells below the excluded, guaranteed-safe top
   terrain layer. Its one-cell clue shell
-  expands the 8×8×16 play volume to 10×10×18.
+  expands the 8×8×24 play volume to 10×10×26.
   Pregame zero-clue flood fills carve stable cavern systems beneath the surface.
 - A selected Rook-, Bishop-, or Trishop-moving piece can freely scout one cell
   away using one chosen component of its movement pattern across all three

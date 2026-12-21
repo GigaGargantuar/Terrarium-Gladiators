@@ -1,12 +1,26 @@
-import { TerrariumModel, Side, Kind, Plane, TRUE_3D, GeneralComponent, canSplitGeneral, prepareBotTurn } from "./engine.js?v=general-promotion";
-import { WorldRenderer } from "./webgl-renderer.js?v=general-promotion";
+import { TerrariumModel, Side, Kind, Plane, TRUE_3D, GeneralComponent, BOARD_HEIGHT, canSplitGeneral, prepareBotTurn } from "./engine.js?v=taller-arena";
+import { WorldRenderer } from "./webgl-renderer.js?v=move-playback";
 import { PeerSession } from "./p2p.js";
 
 const model=new TerrariumModel(),canvas=document.querySelector("#board"),renderer=new WorldRenderer(canvas);
-const ui={turn:document.querySelector("#turn-label"),message:document.querySelector("#message"),selected:document.querySelector("#selected-piece"),mode:document.querySelector("#mode-select"),role:document.querySelector("#role-note"),mine:document.querySelector("#minesweeper-toggle"),botMarksRow:document.querySelector("#bot-marks-toggle-row"),botMarks:document.querySelector("#bot-marks-toggle"),scout:document.querySelector("#scout-controls"),scoutPattern:document.querySelector("#scout-pattern"),scoutButton:document.querySelector("#scout-button"),layer:document.querySelector("#layer-toggle"),depth:document.querySelector("#depth-slider"),depthOut:document.querySelector("#depth-output"),camera:document.querySelector("#camera-readout"),help:document.querySelector("#help-dialog"),promotion:document.querySelector("#promotion-dialog"),thinking:document.querySelector("#thinking"),deselect:document.querySelector(".deselect-note"),sidebar:document.querySelector(".sidebar"),networkTools:document.querySelector("#network-tools"),networkSummary:document.querySelector("#network-summary"),networkLeave:document.querySelector("#network-leave-button"),multiplayer:document.querySelector("#multiplayer-dialog"),multiplayerStatus:document.querySelector("#multiplayer-status"),multiplayerClose:document.querySelector("#multiplayer-close"),peerStart:document.querySelector("#peer-start"),hostStage:document.querySelector("#host-connection"),joinStage:document.querySelector("#join-connection"),hostButton:document.querySelector("#host-game-button"),joinButton:document.querySelector("#join-game-button"),inviteCode:document.querySelector("#peer-invite-code"),responseInput:document.querySelector("#peer-response-input"),hostInput:document.querySelector("#peer-host-input"),responseCode:document.querySelector("#peer-response-code"),copyInvite:document.querySelector("#copy-invite-button"),copyResponse:document.querySelector("#copy-response-button"),acceptResponse:document.querySelector("#accept-response-button"),createResponse:document.querySelector("#create-response-button"),multiplayerReturn:document.querySelector("#multiplayer-return-button"),undo:document.querySelector("#undo-button"),restart:document.querySelector("#restart-button")};
+const ui={turn:document.querySelector("#turn-label"),message:document.querySelector("#message"),selected:document.querySelector("#selected-piece"),mode:document.querySelector("#mode-select"),role:document.querySelector("#role-note"),mine:document.querySelector("#minesweeper-toggle"),botMarksRow:document.querySelector("#bot-marks-toggle-row"),botMarks:document.querySelector("#bot-marks-toggle"),scout:document.querySelector("#scout-controls"),scoutPattern:document.querySelector("#scout-pattern"),scoutButton:document.querySelector("#scout-button"),layer:document.querySelector("#layer-toggle"),depth:document.querySelector("#depth-slider"),depthOut:document.querySelector("#depth-output"),camera:document.querySelector("#camera-readout"),help:document.querySelector("#help-dialog"),promotion:document.querySelector("#promotion-dialog"),thinking:document.querySelector("#thinking"),deselect:document.querySelector(".deselect-note"),networkTools:document.querySelector("#network-tools"),networkSummary:document.querySelector("#network-summary"),networkLeave:document.querySelector("#network-leave-button"),multiplayer:document.querySelector("#multiplayer-dialog"),multiplayerStatus:document.querySelector("#multiplayer-status"),multiplayerClose:document.querySelector("#multiplayer-close"),peerStart:document.querySelector("#peer-start"),hostStage:document.querySelector("#host-connection"),joinStage:document.querySelector("#join-connection"),hostButton:document.querySelector("#host-game-button"),joinButton:document.querySelector("#join-game-button"),inviteCode:document.querySelector("#peer-invite-code"),responseInput:document.querySelector("#peer-response-input"),hostInput:document.querySelector("#peer-host-input"),responseCode:document.querySelector("#peer-response-code"),copyInvite:document.querySelector("#copy-invite-button"),copyResponse:document.querySelector("#copy-response-button"),acceptResponse:document.querySelector("#accept-response-button"),createResponse:document.querySelector("#create-response-button"),multiplayerReturn:document.querySelector("#multiplayer-return-button"),undo:document.querySelector("#undo-button"),restart:document.querySelector("#restart-button")};
+const controlsButton = document.querySelector("#controls-button");
+const controlsPopover = document.querySelector("#controls-popover");
+const controlsClose = document.querySelector("#controls-close");
+const historyButton = document.querySelector("#history-button");
+const historyControls = document.querySelector("#history-controls");
+const historyPrevious = document.querySelector("#history-previous");
+const historyNext = document.querySelector("#history-next");
+const historyPosition = document.querySelector("#history-position");
+let historyCursor = null;
+let heldHistoryKey = null;
 let botWorker=null,botTimer=null,positionVersion=0,dirty=true,lastTime=performance.now(),pointerStart=null,pointerLast=null,dragging=false;
+let deferredBotResult = null;
 const MatchMode=Object.freeze({PVP:"pvp",PVBOT:"pvbot",BOTVBOT:"botvbot",P2P:"p2p"});
-const P2P_PROTOCOL = 4;
+const P2P_PROTOCOL = 5;
+const maxFocusLayer = BOARD_HEIGHT - 2;
+const maxCameraHeightOffset = BOARD_HEIGHT - 9;
+ui.depth.max = String(maxFocusLayer);
 const splitButton = document.querySelector("#split-general");
 const filterButtons = [...document.querySelectorAll("[data-move-filter]")];
 const filtersByKey = [Plane.YZ, Plane.XZ, Plane.XY, TRUE_3D];
@@ -19,7 +33,8 @@ const clonePieces=pieces=>pieces.map(p=>({...p,position:{...p.position}}));
 const same=(a,b)=>a&&b&&a.x===b.x&&a.y===b.y&&a.z===b.z;
 const lerp=(a,b,t)=>a+(b-a)*t;
 const isBotTurn=()=>matchMode===MatchMode.BOTVBOT||(matchMode===MatchMode.PVBOT&&model.turn===Side.BLACK);
-const isHumanTurn=()=>matchMode===MatchMode.P2P?p2pConnected&&p2pPeerReady&&model.turn===p2pLocalSide:!isBotTurn();
+const viewingHistory = () => historyCursor !== null;
+const isHumanTurn=()=>!viewingHistory()&&(matchMode===MatchMode.P2P?p2pConnected&&p2pPeerReady&&model.turn===p2pLocalSide:!isBotTurn());
 const sideName=side=>side.toUpperCase();
 const layerLabel=()=>`Z${String(renderer.focusLayer).padStart(2,"0")}–${String(renderer.focusLayer+1).padStart(2,"0")}`;
 const splitAvailable = () => canSplitGeneral(model.selected);
@@ -54,21 +69,35 @@ function releaseMoveFilter(source) {
   if (heldMoveFilters.delete(source)) syncMoveFilters();
 }
 
+function setControlsOpen(isOpen, focus = true) {
+  controlsPopover.hidden = !isOpen;
+  controlsButton.setAttribute("aria-expanded", String(isOpen));
+  if (focus) (isOpen ? controlsClose : controlsButton).focus();
+}
+
 function startBotWorker(){
-  botWorker?.terminate();botWorker=new Worker(new URL("./bot-worker.js?v=general-promotion",import.meta.url),{type:"module"});
-  botWorker.addEventListener("message",event=>{
-    const {version,move}=event.data;if(version!==positionVersion||!isBotTurn())return;
-    if(!move){model.message=`${sideName(model.turn)} bot has no legal move.`;ui.thinking.hidden=true;syncUI();return}
-    model.setPlane(move.plane);
-    if(model.select(move.pieceId) && playMove(move.target, !!move.split)){
-      if(model.pendingPromotionPieceId!=null)model.promote(Kind.QUEEN);
-      pendingBot=isBotTurn()&&!model.winner;
-    }
-    ui.thinking.hidden=true;syncUI();
-  });
+  deferredBotResult = null;
+  botWorker?.terminate();botWorker=new Worker(new URL("./bot-worker.js?v=taller-arena",import.meta.url),{type:"module"});
+  botWorker.addEventListener("message",event=>applyBotResult(event.data));
   botWorker.addEventListener("error",()=>{if(isBotTurn()){model.message=`${sideName(model.turn)} bot search failed. Undo or restart to continue.`;ui.thinking.hidden=true;syncUI()}});
 }
 startBotWorker();
+
+function applyBotResult(result) {
+  const {version,move} = result;
+  if (version!==positionVersion||!isBotTurn()) return;
+  if (transitionActive() || viewingHistory()) {
+    deferredBotResult = result;
+    return;
+  }
+  if(!move){model.message=`${sideName(model.turn)} bot has no legal move.`;ui.thinking.hidden=true;syncUI();return}
+  model.setPlane(move.plane);
+  if(model.select(move.pieceId) && playMove(move.target, !!move.split)){
+    if(model.pendingPromotionPieceId!=null)model.promote(Kind.QUEEN);
+    pendingBot=isBotTurn()&&!model.winner;
+  }
+  ui.thinking.hidden=true;syncUI();
+}
 
 function startTransition(movingId,moveFrom,terrainBefore,minesBefore,cluesBefore,piecesBefore){
   falls=[];terrainBreaks=[];pieceRemovals=[];transitionElapsed=0;preImpactSolids=terrainBefore;preImpactMines=minesBefore;preImpactClues=cluesBefore;preImpactPieces=piecesBefore;const delays=new Map();
@@ -95,6 +124,31 @@ function startTransition(movingId,moveFrom,terrainBefore,minesBefore,cluesBefore
   if(terrainBreaks.length)impactTime=Math.max(impactTime,Math.max(...terrainBreaks.map(change=>change.at+.08)));
   if(pieceRemovals.length)impactTime=Math.max(impactTime,Math.max(...pieceRemovals.map(removal=>removal.at+.08)));
 }
+
+function showHistoryPosition(index) {
+  const latest = model.history.length;
+  const target = Math.max(0, Math.min(index, latest));
+  if (target === (historyCursor ?? latest)) return;
+  historyCursor = target === latest ? null : target;
+  if (viewingHistory()) clearTransition();
+  syncUI();
+  if (!viewingHistory()) resumeLivePlay();
+}
+
+function stepHistory(direction) {
+  showHistoryPosition((historyCursor ?? model.history.length) + direction);
+}
+
+function updateHistoryKey(now) {
+  if (!heldHistoryKey || now < heldHistoryKey.next) return;
+  if (ui.help.open || ui.multiplayer.open) {
+    heldHistoryKey = null;
+    return;
+  }
+  const elapsed = now - heldHistoryKey.started;
+  heldHistoryKey.next = now + (elapsed >= 850 ? 55 : 95);
+  stepHistory(heldHistoryKey.direction);
+}
 function transitionActive(){return preImpactSolids!==null}
 function progress(a){return Math.max(0,Math.min(1,(transitionElapsed-a.delay)/a.duration))}
 function activeFall(pieceId){const list=falls.filter(a=>a.fall.pieceId===pieceId).sort((a,b)=>a.delay-b.delay);return [...list].reverse().find(a=>transitionElapsed>=a.delay)||list[0]||null}
@@ -110,12 +164,35 @@ function renderPieces(){
   if(preImpactPieces){const animatedIds=new Set(falls.map(a=>a.fall.pieceId));for(const piece of preImpactPieces)if(!finalIds.has(piece.id)&&!animatedIds.has(piece.id))result.push({piece,position:{...piece.position},opacity:1})}
   return result;
 }
-function finishTransition(){preImpactSolids=null;preImpactMines=null;preImpactClues=null;preImpactPieces=null;falls=[];terrainBreaks=[];pieceRemovals=[];dirty=true;syncUI();drainPeerMessages();if(pendingBot&&isBotTurn()&&!model.winner&&model.pendingPromotionPieceId==null){pendingBot=false;queueBot()}}
+function finishTransition(){
+  clearTransition();
+  syncUI();
+  resumeLivePlay();
+}
+function resumeLivePlay(){
+  if(viewingHistory())return;
+  drainPeerMessages();
+  if(transitionActive())return;
+  if(deferredBotResult){const result=deferredBotResult;deferredBotResult=null;applyBotResult(result);}
+  if(!transitionActive()&&pendingBot&&isBotTurn()&&!model.winner&&model.pendingPromotionPieceId==null){pendingBot=false;queueBot()}
+}
 function updateTransition(dt){if(!transitionActive())return;transitionElapsed+=dt;for(const change of terrainBreaks)if(!change.applied&&transitionElapsed>=change.at){change.applied=true;const index=model.solidIndex(change.cell.x,change.cell.y,change.cell.z);preImpactSolids[index]=change.solid?1:0;preImpactClues?.add(`${change.cell.x},${change.cell.y},${change.cell.z}`);if(preImpactMines&&preImpactMines[index]!==model.mines[index]){preImpactMines[index]=model.mines[index];for(let dx=-1;dx<=1;dx++)for(let dy=-1;dy<=1;dy++)for(let dz=-1;dz<=1;dz++)preImpactClues?.add(`${change.cell.x+dx},${change.cell.y+dy},${change.cell.z+dz}`)}}for(const removal of pieceRemovals)if(!removal.applied&&transitionElapsed>=removal.at){removal.applied=true;preImpactPieces=preImpactPieces?.filter(piece=>piece.id!==removal.pieceId)??null}impactTime-=dt;if(impactTime<=0)finishTransition();dirty=true}
 
 function syncUI(){
+  const snapshot = viewingHistory() ? model.history[historyCursor] : null;
+  historyButton.disabled = !model.history.length;
+  historyButton.textContent = snapshot ? "LIVE POSITION" : "MOVE HISTORY";
+  historyButton.setAttribute("aria-expanded", String(!!snapshot));
+  historyControls.hidden = !snapshot;
+  historyPrevious.disabled = historyCursor === 0;
+  historyPosition.textContent = snapshot ? `Move ${historyCursor} / ${model.history.length}` : "";
   const botThinking=!ui.thinking.hidden,p2pWaiting=matchMode===MatchMode.P2P&&(!p2pConnected||!p2pPeerReady);ui.turn.textContent=model.winner?`${sideName(model.winner)} WINS`:p2pWaiting?"P2P NOT CONNECTED":botThinking?`${sideName(model.turn)} BOT THINKING`:`${sideName(model.turn)} TO MOVE`;ui.turn.classList.toggle("black",model.turn===Side.BLACK&&!model.winner);
-  ui.message.textContent=model.message;const piece=model.selected,promotionStatus=piece?.promoted?" ✦ TRUE 3D":piece?.pawnOrigin?" ↩ RETURN HOME":"";
+  if (snapshot) {
+    ui.turn.textContent = `${sideName(snapshot.turn)} TO MOVE`;
+    ui.turn.classList.toggle("black", snapshot.turn === Side.BLACK);
+  }
+  ui.message.textContent=snapshot ? "Viewing move history." : model.message;
+  const piece=snapshot ? null : model.selected,promotionStatus=piece?.promoted?" ✦ TRUE 3D":piece?.pawnOrigin?" ↩ RETURN HOME":"";
   const pieceLabel=piece?.kind===Kind.GENERAL?`General ${componentId(piece.generalComponents)}${piece.promoted?" · PROMOTED":""}`:`${piece?.kind}${promotionStatus}`;
   ui.selected.textContent=piece?`${pieceLabel}  ·  ${TerrariumModel.cellName(piece.position)}`:"No piece selected";
   if (splitGeneralId !== model.selectedId) splitGeneralId = null;
@@ -125,31 +202,39 @@ function syncUI(){
   ui.role.textContent=matchMode===MatchMode.P2P?(p2pPeerReady?`Direct P2P · You are ${sideName(p2pLocalSide)}`:`P2P multiplayer · ${p2pStatus}`):matchMode===MatchMode.PVP?"Same-device PvP · pass control each turn":matchMode===MatchMode.BOTVBOT?"Bot vs Bot · spectator mode":"You are White · Black is the bot";
   ui.deselect.textContent=matchMode===MatchMode.P2P?"P2P moves are sent directly between browsers":model.minesweeperEnabled?"Empty cell: LMB safe · RMB flag":"Right-click to deselect";
   ui.botMarksRow.hidden=!model.minesweeperEnabled;
-  ui.mine.disabled=matchMode===MatchMode.P2P;ui.undo.disabled=matchMode===MatchMode.P2P;ui.mode.disabled=matchMode===MatchMode.P2P;ui.networkTools.hidden=matchMode!==MatchMode.P2P;ui.sidebar.classList.toggle("network-active",matchMode===MatchMode.P2P);ui.networkSummary.textContent=p2pStatus;ui.networkLeave.hidden=matchMode!==MatchMode.P2P;ui.multiplayerReturn.hidden=!p2pConnected;
+  ui.mine.disabled=matchMode===MatchMode.P2P;ui.undo.disabled=!!snapshot||matchMode===MatchMode.P2P||transitionActive()||!model.history.length;ui.mode.disabled=!!snapshot||matchMode===MatchMode.P2P;ui.networkTools.hidden=matchMode!==MatchMode.P2P;ui.networkSummary.textContent=p2pStatus;ui.networkLeave.hidden=matchMode!==MatchMode.P2P;ui.multiplayerReturn.hidden=!p2pConnected;
   syncMoveFilters();
   const patterns=model.minesweeperEnabled&&piece?model.scoutPatterns(piece):[],previous=ui.scoutPattern.value;ui.scout.hidden=!patterns.length;ui.scoutPattern.replaceChildren(...patterns.map(pattern=>{const option=document.createElement("option");option.value=pattern;option.textContent=pattern.replaceAll("-"," ").toUpperCase();return option}));if(patterns.includes(previous))ui.scoutPattern.value=previous;
   ui.camera.textContent=`TRUE 3D / ${Math.round(renderer.elevation).toString().padStart(2,"0")}° / ZOOM ${Math.round(renderer.zoom*100).toString().padStart(3,"0")}%`;
   if(model.pendingPromotionPieceId!=null&&isHumanTurn()&&!transitionActive()&&!ui.promotion.open)ui.promotion.showModal();else if(ui.promotion.open&&!isHumanTurn())ui.promotion.close();dirty=true;
 }
 function draw(){
-  renderer.render(model,preImpactSolids??model.solids,renderPieces(),transitionActive()?[]:selectedMoves(),preImpactMines??model.mines,preImpactClues??model.revealedClues,ui.botMarks.checked);dirty=false;
+  const snapshot = viewingHistory() ? model.history[historyCursor] : null;
+  if (snapshot) {
+    const pieces = snapshot.pieces.map(piece=>({piece,position:piece.position,opacity:1}));
+    renderer.render(snapshot,snapshot.solids,pieces,[],snapshot.mines,snapshot.revealedClues,false);
+  } else {
+    renderer.render(model,preImpactSolids??model.solids,renderPieces(),transitionActive()?[]:selectedMoves(),preImpactMines??model.mines,preImpactClues??model.revealedClues,ui.botMarks.checked);
+  }
+  dirty=false;
 }
-function frame(now){const dt=Math.min(.05,(now-lastTime)/1000);lastTime=now;updateTransition(dt);if(dirty)draw();requestAnimationFrame(frame)}
+function frame(now){const dt=Math.min(.05,(now-lastTime)/1000);lastTime=now;updateHistoryKey(now);updateTransition(dt);if(dirty)draw();requestAnimationFrame(frame)}
 requestAnimationFrame(frame);new ResizeObserver(()=>{dirty=true}).observe(canvas);
 
 function cyclePiece(backward=false){if(!isHumanTurn()||transitionActive())return;const pieces=model.pieces.filter(p=>p.side===model.turn).sort((a,b)=>a.id-b.id);if(!pieces.length)return;let i=pieces.findIndex(p=>p.id===model.selectedId);i=(i+(backward?-1:1)+pieces.length)%pieces.length;model.select(pieces[i].id);syncUI()}
-function reset(){if(matchMode===MatchMode.P2P)closeP2P("You left the P2P match.");clearTimeout(botTimer);heldMoveFilters.clear();pendingBot=false;preImpactSolids=null;preImpactMines=null;preImpactClues=null;preImpactPieces=null;falls=[];terrainBreaks=[];pieceRemovals=[];matchMode=MatchMode.PVBOT;ui.mode.value=matchMode;ui.mine.checked=model.minesweeperEnabled;model.reset();positionVersion++;startBotWorker();ui.thinking.hidden=true;if(ui.promotion.open)ui.promotion.close();if(ui.multiplayer.open)ui.multiplayer.close();syncUI();if(isBotTurn())queueBot()}
+function reset(){if(matchMode===MatchMode.P2P)closeP2P("You left the P2P match.");clearTimeout(botTimer);heldMoveFilters.clear();pendingBot=false;clearTransition();clearHistoryView();setControlsOpen(false,false);matchMode=MatchMode.PVBOT;ui.mode.value=matchMode;ui.mine.checked=model.minesweeperEnabled;model.reset();positionVersion++;startBotWorker();ui.thinking.hidden=true;if(ui.promotion.open)ui.promotion.close();if(ui.multiplayer.open)ui.multiplayer.close();syncUI();if(isBotTurn())queueBot()}
 function setMatchMode(mode){
   if(matchMode===mode)return;const priorMode=matchMode;if(priorMode===MatchMode.P2P)closeP2P("P2P connection closed.");clearTimeout(botTimer);heldMoveFilters.clear();pendingBot=false;matchMode=mode;positionVersion++;startBotWorker();ui.thinking.hidden=true;
-  if(mode===MatchMode.P2P){p2pPreviousMode=priorMode;p2pLocalSide=null;p2pConnected=false;p2pPeerReady=false;p2pSequence=0;pendingPeerMessages=[];p2pStatus="Choose whether to host or join.";resetPeerDialog();ui.multiplayer.showModal();syncUI();return}
+  if(mode===MatchMode.P2P){p2pPreviousMode=priorMode;p2pLocalSide=null;p2pConnected=false;p2pPeerReady=false;p2pSequence=0;pendingPeerMessages=[];p2pStatus="Choose whether to host or join.";resetPeerDialog();setControlsOpen(false,false);ui.multiplayer.showModal();syncUI();return}
   if(model.pendingPromotionPieceId!=null&&isBotTurn()){model.promote(Kind.QUEEN);if(ui.promotion.open)ui.promotion.close();positionVersion++;}
   syncUI();if(transitionActive())pendingBot=isBotTurn()&&!model.winner;else if(isBotTurn())queueBot();
 }
-function undo(){if(matchMode===MatchMode.P2P||transitionActive())return;clearTimeout(botTimer);pendingBot=false;ui.thinking.hidden=true;if(!model.undo())return;if(matchMode===MatchMode.PVBOT&&model.turn===Side.BLACK&&!model.winner)model.undo();positionVersion++;startBotWorker();syncUI();if(isBotTurn())queueBot()}
+function undo(){if(viewingHistory()||matchMode===MatchMode.P2P||transitionActive()||!model.undo())return;clearTimeout(botTimer);pendingBot=false;ui.thinking.hidden=true;if(matchMode===MatchMode.PVBOT&&model.turn===Side.BLACK&&!model.winner)model.undo();positionVersion++;startBotWorker();syncUI();if(isBotTurn())queueBot()}
 function setP2PStatus(message,error=false){p2pStatus=message;ui.multiplayerStatus.textContent=message;ui.multiplayerStatus.classList.toggle("error",error);ui.networkSummary.textContent=message}
 function resetPeerDialog(){ui.peerStart.hidden=false;ui.hostStage.hidden=true;ui.joinStage.hidden=true;ui.multiplayerReturn.hidden=true;ui.inviteCode.value="";ui.responseInput.value="";ui.hostInput.value="";ui.responseCode.value="";ui.acceptResponse.disabled=false;ui.createResponse.disabled=false;ui.hostButton.disabled=false;ui.joinButton.disabled=false;setP2PStatus("Choose whether to host or join.")}
-function clearPeerTransitions(){preImpactSolids=null;preImpactMines=null;preImpactClues=null;preImpactPieces=null;falls=[];terrainBreaks=[];pieceRemovals=[];impactTime=0;transitionElapsed=0}
-function startP2PBoard(side){clearTimeout(botTimer);pendingBot=false;clearPeerTransitions();model.setMinesweeperEnabled(false);ui.mine.checked=false;p2pLocalSide=side;p2pSequence=0;pendingPeerMessages=[];positionVersion++;ui.thinking.hidden=true;if(ui.promotion.open)ui.promotion.close();syncUI()}
+function clearTransition(){preImpactSolids=null;preImpactMines=null;preImpactClues=null;preImpactPieces=null;falls=[];terrainBreaks=[];pieceRemovals=[];impactTime=0;transitionElapsed=0}
+function clearHistoryView(){historyCursor=null;heldHistoryKey=null}
+function startP2PBoard(side){clearTimeout(botTimer);pendingBot=false;clearTransition();clearHistoryView();model.setMinesweeperEnabled(false);ui.mine.checked=false;p2pLocalSide=side;p2pSequence=0;pendingPeerMessages=[];positionVersion++;ui.thinking.hidden=true;if(ui.promotion.open)ui.promotion.close();syncUI()}
 function showPeerSetup(stage){ui.peerStart.hidden=true;ui.hostStage.hidden=stage!=="host";ui.joinStage.hidden=stage!=="join";ui.multiplayerReturn.hidden=true;ui.acceptResponse.disabled=false;ui.createResponse.disabled=false}
 async function hostP2P(){
   const setupVersion=++p2pSetupVersion;
@@ -181,7 +266,7 @@ function handlePeerMessage(message){
   if(matchMode!==MatchMode.P2P||!p2pConnected)return;
   if(message.type==="hello"){const remoteSide=p2pLocalSide===Side.WHITE?Side.BLACK:Side.WHITE;if(message.protocol!==P2P_PROTOCOL||message.side!==remoteSide){failP2P("The peer is using a different game protocol. Start a new match from the same browser version.");return}p2pPeerReady=true;setP2PStatus(`Direct connection ready. You are ${sideName(p2pLocalSide)}.`);model.message=`P2P connected. ${sideName(model.turn)} to move.`;syncUI();return}
   if(!p2pPeerReady){failP2P("The peer sent a game action before protocol setup completed.");return}
-  if(transitionActive()){pendingPeerMessages.push(message);return}
+  if(transitionActive()||viewingHistory()){pendingPeerMessages.push(message);return}
   applyPeerMessage(message);
 }
 function applyPeerMessage(message){
@@ -200,12 +285,14 @@ function applyPeerMessage(message){
   }
   failP2P("The peer sent an unsupported game action.");return false;
 }
-function drainPeerMessages(){if(transitionActive()||!p2pConnected)return;while(pendingPeerMessages.length&&!transitionActive()){const message=pendingPeerMessages.shift();if(!applyPeerMessage(message))return}}
+function drainPeerMessages(){if(transitionActive()||viewingHistory()||!p2pConnected)return;while(pendingPeerMessages.length&&!transitionActive()){const message=pendingPeerMessages.shift();if(!applyPeerMessage(message))return}}
 function failP2P(message){setP2PStatus(message,true);model.message=message;p2pConnected=false;p2pPeerReady=false;pendingPeerMessages=[];peerSession.close();syncUI()}
 function closeP2PDialog(){if(p2pConnected){ui.multiplayer.close();return}cancelP2PSetup()}
 function queueBot(){
-  if(!isBotTurn()||model.winner||model.pendingPromotionPieceId!=null||transitionActive())return;const version=++positionVersion;ui.thinking.hidden=false;syncUI();
-  botTimer=setTimeout(()=>{if(version!==positionVersion||!isBotTurn())return;prepareBotTurn(model);syncUI();const state=model.cloneForBotSearch();botWorker.postMessage({version,state:{solids:[...state.solids],revealedClues:[...state.revealedClues],scanObservations:state.scanObservations,botSafeMarks:[...state.botSafeMarks],botMineFlags:[...state.botMineFlags],cavernProtected:[...state.cavernProtected],disturbedTerrain:[...state.disturbedTerrain],minesweeperEnabled:state.minesweeperEnabled,pieces:state.pieces,turn:state.turn,plane:state.plane,winner:state.winner,message:state.message,selectedId:state.selectedId,enPassantPawnId:state.enPassantPawnId,enPassantTarget:state.enPassantTarget,pendingPromotionPieceId:state.pendingPromotionPieceId,nextId:state.nextId}})},460);
+  if(!isBotTurn()||model.winner||model.pendingPromotionPieceId!=null||transitionActive())return;
+  if(viewingHistory()){pendingBot=true;return}
+  const version=++positionVersion;ui.thinking.hidden=false;syncUI();
+  botTimer=setTimeout(()=>{if(version!==positionVersion||!isBotTurn())return;if(viewingHistory()){pendingBot=true;return}prepareBotTurn(model);syncUI();const state=model.cloneForBotSearch();botWorker.postMessage({version,state:{solids:[...state.solids],revealedClues:[...state.revealedClues],scanObservations:state.scanObservations,botSafeMarks:[...state.botSafeMarks],botMineFlags:[...state.botMineFlags],cavernProtected:[...state.cavernProtected],disturbedTerrain:[...state.disturbedTerrain],minesweeperEnabled:state.minesweeperEnabled,pieces:state.pieces,turn:state.turn,plane:state.plane,winner:state.winner,message:state.message,selectedId:state.selectedId,enPassantPawnId:state.enPassantPawnId,enPassantTarget:state.enPassantTarget,pendingPromotionPieceId:state.pendingPromotionPieceId,nextId:state.nextId}})},460);
 }
 function playMove(target, split) {
   const moving = model.selected;
@@ -245,10 +332,10 @@ function toggleCellAt(hit,mineFlag){return !!(model.minesweeperEnabled&&hit)&&mo
 function point(e){const r=canvas.getBoundingClientRect();return{x:e.clientX-r.left,y:e.clientY-r.top}}
 canvas.addEventListener("pointerdown",e=>{if(e.button===1){e.preventDefault();toggleLayer();return}if(e.button!==0)return;canvas.setPointerCapture(e.pointerId);pointerStart=pointerLast=point(e);dragging=false});
 canvas.addEventListener("pointermove",e=>{if(!pointerStart)return;const here=point(e);if(Math.hypot(here.x-pointerStart.x,here.y-pointerStart.y)>5)dragging=true;if(dragging){renderer.yaw-=(here.x-pointerLast.x)*.009;renderer.elevation=Math.max(-90,Math.min(90,renderer.elevation+(here.y-pointerLast.y)*.18));renderer.updateCamera();syncUI()}pointerLast=here});
-canvas.addEventListener("pointerup",e=>{if(pointerStart&&!dragging)hitAt(point(e));pointerStart=pointerLast=null;dragging=false});canvas.addEventListener("pointercancel",()=>{pointerStart=pointerLast=null;dragging=false});canvas.addEventListener("contextmenu",e=>{e.preventDefault();if(!transitionActive()){const here=point(e),pieceHit=renderer.pickPiece(here,model.pieces),cellHit=cellAt(here);if(pieceHit&&(!cellHit||pieceHit.distance<cellHit.distance)||!toggleCellAt(cellHit,true))model.clearSelection();syncUI()}});
-canvas.addEventListener("wheel",e=>{e.preventDefault();if(renderer.layerFocus){renderer.focusLayer=Math.max(0,Math.min(14,renderer.focusLayer-Math.sign(e.deltaY)));ui.depth.value=renderer.focusLayer;ui.depthOut.value=layerLabel();ui.layer.querySelector("b").textContent=`MB  LAYER FOCUS: ${layerLabel()}`;dirty=true;return}renderer.zoom=Math.max(.55,Math.min(2.5,renderer.zoom*Math.exp(-e.deltaY*.0015)));renderer.updateCamera();syncUI()},{passive:false});
+canvas.addEventListener("pointerup",e=>{if(pointerStart&&!dragging)hitAt(point(e));pointerStart=pointerLast=null;dragging=false});canvas.addEventListener("pointercancel",()=>{pointerStart=pointerLast=null;dragging=false});canvas.addEventListener("contextmenu",e=>{e.preventDefault();if(!viewingHistory()&&!transitionActive()){const here=point(e),pieceHit=renderer.pickPiece(here,model.pieces),cellHit=cellAt(here);if(pieceHit&&(!cellHit||pieceHit.distance<cellHit.distance)||!toggleCellAt(cellHit,true))model.clearSelection();syncUI()}});
+canvas.addEventListener("wheel",e=>{e.preventDefault();if(renderer.layerFocus){renderer.focusLayer=Math.max(0,Math.min(maxFocusLayer,renderer.focusLayer-Math.sign(e.deltaY)));ui.depth.value=renderer.focusLayer;ui.depthOut.value=layerLabel();ui.layer.querySelector("b").textContent=`MB  LAYER FOCUS: ${layerLabel()}`;dirty=true;return}renderer.zoom=Math.max(.55,Math.min(2.5,renderer.zoom*Math.exp(-e.deltaY*.0015)));renderer.updateCamera();syncUI()},{passive:false});
 
-function toggleLayer(){renderer.layerFocus=!renderer.layerFocus;renderer.focusLayer=Math.max(0,Math.min(14,renderer.focusLayer));ui.layer.setAttribute("aria-pressed",String(renderer.layerFocus));ui.layer.querySelector("b").textContent=`MB  LAYER FOCUS: ${renderer.layerFocus?layerLabel():"OFF"}`;ui.depth.disabled=!renderer.layerFocus;ui.depth.value=renderer.focusLayer;ui.depthOut.value=layerLabel();dirty=true}
+function toggleLayer(){renderer.layerFocus=!renderer.layerFocus;renderer.focusLayer=Math.max(0,Math.min(maxFocusLayer,renderer.focusLayer));ui.layer.setAttribute("aria-pressed",String(renderer.layerFocus));ui.layer.querySelector("b").textContent=`MB  LAYER FOCUS: ${renderer.layerFocus?layerLabel():"OFF"}`;ui.depth.disabled=!renderer.layerFocus;ui.depth.value=renderer.focusLayer;ui.depthOut.value=layerLabel();dirty=true}
 for (const button of filterButtons) {
   button.addEventListener("pointerdown", event => {
     if (event.button !== 0) return;
@@ -270,6 +357,11 @@ for (const button of filterButtons) {
 }
 ui.layer.addEventListener("click",toggleLayer);ui.depth.addEventListener("input",()=>{renderer.focusLayer=Number(ui.depth.value);ui.depthOut.value=layerLabel();ui.layer.querySelector("b").textContent=`MB  LAYER FOCUS: ${layerLabel()}`;dirty=true});
 document.querySelector("#undo-button").addEventListener("click",undo);document.querySelector("#restart-button").addEventListener("click",reset);document.querySelector("#help-button").addEventListener("click",()=>ui.help.showModal());
+controlsButton.addEventListener("click",()=>setControlsOpen(controlsPopover.hidden));
+controlsClose.addEventListener("click",()=>setControlsOpen(false));
+historyButton.addEventListener("click",()=>viewingHistory()?showHistoryPosition(model.history.length):stepHistory(-1));
+historyPrevious.addEventListener("click",()=>stepHistory(-1));
+historyNext.addEventListener("click",()=>stepHistory(1));
 ui.mode.addEventListener("change",()=>setMatchMode(ui.mode.value));
 ui.mine.addEventListener("change",()=>{model.minesweeperEnabled=ui.mine.checked;reset()});
 ui.botMarks.addEventListener("change",()=>{dirty=true});
@@ -289,10 +381,32 @@ function setSplitModifier(held) {
   splitModifier = held;
   if (splitAvailable()) syncUI();
 }
-window.addEventListener("keyup",e=>{if(e.key==="Shift")setSplitModifier(false);releaseMoveFilter(e.code)});
-window.addEventListener("blur",()=>{setSplitModifier(false);heldMoveFilters.clear();syncMoveFilters()});
+window.addEventListener("keyup",e=>{if(e.key==="Shift")setSplitModifier(false);if(heldHistoryKey?.key===e.key)heldHistoryKey=null;releaseMoveFilter(e.code)});
+window.addEventListener("blur",()=>{heldHistoryKey=null;setSplitModifier(false);heldMoveFilters.clear();syncMoveFilters()});
 window.addEventListener("keydown",e=>{
-  if(ui.help.open){if(["h","Escape"].includes(e.key))ui.help.close();return}if(ui.multiplayer.open)return;const key=e.key.toLowerCase();if(ui.promotion.open){const promotion={q:Kind.QUEEN,r:Kind.ROOK,b:Kind.BISHOP,n:Kind.KNIGHT,t:Kind.TRISHOP}[key];if(promotion)document.querySelector(`[data-kind="${promotion}"]`).click();return}
+  if(ui.help.open){if(["h","Escape"].includes(e.key))ui.help.close();return}if(ui.multiplayer.open)return;
+  const key=e.key.toLowerCase();
+  if ((key === "arrowleft" || key === "arrowright") && !e.target.matches?.("input, select, textarea")) {
+    e.preventDefault();
+    if (!e.repeat) {
+      const now = performance.now(), direction = key === "arrowleft" ? -1 : 1;
+      heldHistoryKey = {key:e.key,direction,started:now,next:now+300};
+      stepHistory(direction);
+    }
+    return;
+  }
+  if(ui.promotion.open){const promotion={q:Kind.QUEEN,r:Kind.ROOK,b:Kind.BISHOP,n:Kind.KNIGHT,t:Kind.TRISHOP}[key];if(promotion)document.querySelector(`[data-kind="${promotion}"]`).click();return}
+  if (key === "escape" && !controlsPopover.hidden) {
+    e.preventDefault();
+    setControlsOpen(false);
+    return;
+  }
+  if (key === "escape" && viewingHistory()) {
+    showHistoryPosition(model.history.length);
+    return;
+  }
+  if (key === "tab" && (!controlsPopover.hidden || (e.target !== canvas && e.target !== document.body))) return;
+  if (controlsPopover.contains(e.target) && e.target.matches("select, input, textarea")) return;
   if(key==="shift"){setSplitModifier(true);return}
   const filterKey = /^(?:Digit|Numpad)([1-4])$/.exec(e.code);
   if (filterKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
@@ -301,7 +415,7 @@ window.addEventListener("keydown",e=>{
     return;
   }
   if(["tab","q","e","u","r","h","m","arrowup","arrowdown"].includes(key))e.preventDefault();
-  if(key==="tab")cyclePiece(e.shiftKey);else if(key==="u")undo();else if(key==="r")reset();else if(key==="h")ui.help.showModal();else if(key==="m")toggleLayer();else if(key==="q"||key==="e"){renderer.yaw+=(key==="e"?1:-1)*Math.PI/2;renderer.updateCamera();syncUI()}else if(key==="arrowup"||key==="arrowdown"){renderer.heightOffset=Math.max(-7,Math.min(7,renderer.heightOffset+(key==="arrowdown"?1:-1)));renderer.updateCamera();syncUI()}else if(key==="escape"){model.clearSelection();syncUI()}
+  if(key==="tab")cyclePiece(e.shiftKey);else if(key==="u")undo();else if(key==="r")reset();else if(key==="h")setControlsOpen(controlsPopover.hidden);else if(key==="m")toggleLayer();else if(key==="q"||key==="e"){renderer.yaw+=(key==="e"?1:-1)*Math.PI/2;renderer.updateCamera();syncUI()}else if(key==="arrowup"||key==="arrowdown"){renderer.heightOffset=Math.max(-7,Math.min(maxCameraHeightOffset,renderer.heightOffset+(key==="arrowdown"?1:-1)));renderer.updateCamera();syncUI()}else if(key==="escape"){model.clearSelection();syncUI()}
 });
 
 syncUI();
