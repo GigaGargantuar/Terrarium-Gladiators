@@ -77,11 +77,14 @@ public sealed class TerrariumModel
     private sealed record PieceImpact(List<ChessPiece> Survivors, int BaseZ, ChessPiece? Crushed, int GeneralCount);
 
     private sealed record Snapshot(bool[,,] Solids, bool[,,] Mines, HashSet<Int3> RevealedClues, List<ScanObservation> ScanObservations, HashSet<Int3> CavernProtected, HashSet<Int3> DisturbedTerrain, List<ChessPiece> Pieces, Side Turn,
-        MovementPlane Plane, Side? Winner, string Message, int? SelectedId,
+        MovementPlane Plane, Side? Winner, int? KingTurnsRemaining, string Message, int? SelectedId,
         int? EnPassantPawnId, Int3? EnPassantTarget, int? PendingPromotionPieceId, int NextId);
 
     private readonly List<Snapshot> _history = new();
     private int _nextId;
+    private int? _kingTurnsRemaining;
+    private bool _testingKingEscape;
+    private const int KingTurnLimit = 100;
 
     public bool[,,] Solids { get; private set; } = new bool[BoardSide, BoardSide, BoardHeight];
     public bool[,,] Mines { get; private set; } = new bool[BoardSide, BoardSide, BoardHeight];
@@ -98,6 +101,36 @@ public sealed class TerrariumModel
     public Side Turn { get; private set; }
     public MovementPlane Plane { get; private set; }
     public Side? Winner { get; private set; }
+    public int? KingTurnsRemaining
+    {
+        get => Winner is null && Pieces.Count == 2 &&
+               Pieces.All(piece => piece.Kind == PieceKind.King) &&
+               !Pieces.All(piece => piece.Promoted) &&
+               Pieces[0].Side != Pieces[1].Side
+            ? _kingTurnsRemaining ?? KingTurnLimit
+            : null;
+        private set => _kingTurnsRemaining = value;
+    }
+    public string? DrawReason
+    {
+        get
+        {
+            if (_testingKingEscape || Winner is not null || PendingPromotionPieceId is not null || Pieces.Count != 2 ||
+                Pieces[0].Kind != PieceKind.King || Pieces[1].Kind != PieceKind.King || Pieces[0].Side == Pieces[1].Side)
+                return null;
+
+            var mover = Pieces[0].Side == Turn ? 0 : 1;
+            var king = Pieces[mover];
+            var enemy = Pieces[1 - mover];
+            if (king.Promoted && enemy.Promoted) return "Insufficient mating material";
+            var hasEscape = HasKingEscape(mover);
+            if (!hasEscape && !KingAttacks(enemy, king.Position)) return "Stalemate";
+            if (KingTurnsRemaining == 0) return "50-move limit";
+            return null;
+        }
+    }
+    public bool IsDraw => DrawReason is not null;
+    public bool IsGameOver => Winner is not null || IsDraw;
     public string Message { get; private set; } = string.Empty;
     public int? SelectedId { get; private set; }
     public List<PieceFallEvent> LastFalls { get; } = new();
@@ -108,6 +141,7 @@ public sealed class TerrariumModel
     private Int3? EnPassantTarget { get; set; }
     public ChessPiece? Selected => Pieces.FirstOrDefault(p => p.Id == SelectedId);
     internal int MoveCount => _history.Count;
+    internal IReadOnlyList<IReadOnlyList<ChessPiece>> RecentPositions { get; private set; } = [];
 
     public TerrariumModel() => Reset();
 
@@ -118,6 +152,7 @@ public sealed class TerrariumModel
 
     internal TerrariumModel CloneForSimulation() => new(false)
     {
+        _testingKingEscape = _testingKingEscape,
         Solids = (bool[,,])Solids.Clone(),
         Mines = (bool[,,])Mines.Clone(),
         RevealedClues = new HashSet<Int3>(RevealedClues),
@@ -133,6 +168,7 @@ public sealed class TerrariumModel
         Turn = Turn,
         Plane = Plane,
         Winner = Winner,
+        KingTurnsRemaining = _kingTurnsRemaining,
         Message = Message,
         SelectedId = SelectedId,
         EnPassantPawnId = EnPassantPawnId,
@@ -144,6 +180,10 @@ public sealed class TerrariumModel
     internal TerrariumModel CloneForBotSearch()
     {
         var copy = CloneForSimulation();
+        // Snapshots never change. Keep only piece layouts for repetition
+        // scoring, without sharing the minefields kept for undo.
+        copy.RecentPositions = _history.Count == 0 ? RecentPositions :
+            _history.TakeLast(12).Select(snapshot => snapshot.Pieces).ToArray();
         copy.Mines = new bool[BoardSide, BoardSide, BoardHeight];
         foreach (var cell in BotMineFlags.Where(cell => IsInside(cell) && Solids[cell.X, cell.Y, cell.Z]))
             copy.Mines[cell.X, cell.Y, cell.Z] = true;
@@ -175,6 +215,7 @@ public sealed class TerrariumModel
         Turn = Side.White;
         Plane = MovementPlane.XY;
         Winner = null;
+        KingTurnsRemaining = null;
         SelectedId = null;
         EnPassantPawnId = null;
         EnPassantTarget = null;
@@ -228,7 +269,7 @@ public sealed class TerrariumModel
 
     public bool ToggleCellMark(Int3 cell, bool mineFlag)
     {
-        if (!MinesweeperEnabled || !IsInside(cell) || PieceAt(cell) is not null) return false;
+        if (!MinesweeperEnabled || IsGameOver || !IsInside(cell) || PieceAt(cell) is not null) return false;
         var selected = mineFlag ? MineFlags : SafeMarks;
         var other = mineFlag ? SafeMarks : MineFlags;
         other.Remove(cell);
@@ -311,13 +352,13 @@ public sealed class TerrariumModel
     public void SetPlane(MovementPlane plane)
     {
         Plane = plane;
-        Message = $"Movement plane rotated to {plane}.";
+        if (!IsGameOver) Message = $"Movement plane rotated to {plane}.";
     }
 
     public bool Select(int id)
     {
         var piece = Pieces.FirstOrDefault(p => p.Id == id);
-        if (piece is null || Winner is not null) return false;
+        if (piece is null || IsGameOver) return false;
         if (piece.Side != Turn)
         {
             Message = $"It is {Turn}'s turn.";
@@ -339,7 +380,7 @@ public sealed class TerrariumModel
 
     public IReadOnlyList<MoveOption> MoveOptions(MovementFilter filter = MovementFilter.All, bool split = false)
     {
-        if (Selected is not { } piece || Winner is not null || PendingPromotionPieceId is not null)
+        if (Selected is not { } piece || IsGameOver || PendingPromotionPieceId is not null)
             return Array.Empty<MoveOption>();
 
         var moves = new List<MoveOption>();
@@ -376,7 +417,7 @@ public sealed class TerrariumModel
     private IReadOnlyList<Int3> LegalMoves(ChessPiece? piece, bool includeCastling, bool split)
     {
         piece ??= Selected;
-        if (piece is null || Winner is not null) return Array.Empty<Int3>();
+        if (piece is null || IsGameOver) return Array.Empty<Int3>();
 
         var result = new List<Int3>();
         if (split && !CanSplit(piece)) return result;
@@ -497,7 +538,7 @@ public sealed class TerrariumModel
 
     public int? Scout(string pattern)
     {
-        var piece = Selected; if (!MinesweeperEnabled || piece is null || !ScoutPatterns(piece).Contains(pattern) || Winner is not null) return null;
+        var piece = Selected; if (!MinesweeperEnabled || piece is null || !ScoutPatterns(piece).Contains(pattern) || IsGameOver) return null;
         IEnumerable<Int3> directions = pattern switch
         {
             "orthogonal" =>
@@ -808,6 +849,7 @@ public sealed class TerrariumModel
 
     public bool TryMove(Int3 target, bool split = false)
     {
+        if (IsGameOver) return false;
         LastFalls.Clear();
         LastTerrainChanges.Clear();
         LastPieceRemovals.Clear();
@@ -819,6 +861,17 @@ public sealed class TerrariumModel
         }
 
         PushHistory();
+        return ApplyGeneratedMove(piece, target, split);
+    }
+
+    // The bot already enumerated legal targets on an identical position.
+    // Its one-use simulation clones don't need validation or undo snapshots.
+    internal bool ApplyGeneratedMove(ChessPiece piece, Int3 target, bool split)
+    {
+        var promotionClockWasRunning = Pieces.Count == 2 &&
+            Pieces.All(candidate => candidate.Kind == PieceKind.King && !candidate.Promoted) &&
+            Pieces[0].Side != Pieces[1].Side;
+        if (KingTurnsRemaining is { } remaining) KingTurnsRemaining = remaining - 1;
         var from = piece.Position;
         var events = new List<string>();
         split |= SplitsToPromote(piece, target);
@@ -858,7 +911,7 @@ public sealed class TerrariumModel
                     if (Winner is null) ResolveGravity(events);
                 }
                 if (Winner is null) Message = string.Join("  ", events);
-                return FinishMove(piece);
+                return FinishMove(promotionClockWasRunning);
             }
         }
         else
@@ -940,8 +993,9 @@ public sealed class TerrariumModel
             EnPassantPawnId = piece.Id;
             EnPassantTarget = new Int3(from.X, (from.Y + target.Y) / 2, from.Z);
         }
-        if (Winner is not null) return FinishMove(piece);
+        if (Winner is not null) return FinishMove(promotionClockWasRunning);
         ResolveGravity(events, releasesWallLatch ? piece.Id : null);
+        if (Winner is not null) return FinishMove(promotionClockWasRunning);
 
         if (Pieces.Contains(piece) && piece.Kind == PieceKind.Pawn && OnEnemyBackRank(piece))
         {
@@ -961,21 +1015,94 @@ public sealed class TerrariumModel
             (piece.Kind == PieceKind.General ? $"{CellName(target)}." : $"along {Plane}.") :
             $"{piece.Side} {piece.Kind}: {CellName(from)} → {CellName(target)}" +
             (piece.Kind == PieceKind.General ? "." : $" on {Plane}.");
-        if (Winner is null) Message = events.Count == 0 ? moved : moved + "  " + string.Join("  ", events);
-        return FinishMove(piece);
+        Message = events.Count == 0 ? moved : moved + "  " + string.Join("  ", events);
+        return FinishMove(promotionClockWasRunning);
     }
 
-    private bool FinishMove(ChessPiece moved)
+    private bool FinishMove(bool promotionClockWasRunning)
     {
         SelectedId = null;
+        if (promotionClockWasRunning && Pieces.Count == 2 &&
+            Pieces.All(piece => piece.Kind == PieceKind.King) &&
+            Pieces.Any(piece => piece.Promoted) && !Pieces.All(piece => piece.Promoted))
+            KingTurnsRemaining = KingTurnLimit;
         if (Winner is null && PendingPromotionPieceId is null)
+        {
             Turn = Turn == Side.White ? Side.Black : Side.White;
+            if (!_testingKingEscape && Pieces.Count == 2 && Pieces.All(piece => piece.Kind == PieceKind.King))
+            {
+                var mover = Pieces[0].Side == Turn ? 0 : 1;
+                var king = Pieces[mover];
+                var enemy = Pieces[1 - mover];
+                if (king.Promoted && enemy.Promoted)
+                {
+                    Message = "Draw — insufficient mating material.";
+                }
+                else
+                {
+                    var hasEscape = HasKingEscape(mover);
+                    if (!hasEscape && KingAttacks(enemy, king.Position))
+                    {
+                        Winner = enemy.Side;
+                        Message = $"{king.Side} is checkmated. {enemy.Side} wins!";
+                    }
+                    else if (DrawReason is { } reason)
+                    {
+                        Message = $"Draw — {reason.ToLowerInvariant()}.";
+                    }
+                }
+            }
+        }
         return true;
+    }
+
+    private static bool KingAttacks(ChessPiece king, Int3 target)
+    {
+        var delta = target - king.Position;
+        return Math.Abs(delta.X) <= 1 && Math.Abs(delta.Y) <= 1 && Math.Abs(delta.Z) <= 1 &&
+               (king.Promoted || delta.X == 0 || delta.Y == 0 || delta.Z == 0);
+    }
+
+    private bool HasKingEscape(int mover)
+    {
+        var king = Pieces[mover];
+        var enemy = Pieces[1 - mover];
+        // A supported, empty step on the settled surface cannot disturb
+        // terrain. Most positions have one well clear of the opposing king.
+        for (var dx = -1; dx <= 1; dx++)
+        for (var dy = -1; dy <= 1; dy++)
+        {
+            if (dx == 0 && dy == 0) continue;
+            var to = king.Position + new Int3(dx, dy, 0);
+            if (Math.Abs(to.X - enemy.Position.X) <= 1 && Math.Abs(to.Y - enemy.Position.Y) <= 1 &&
+                Math.Abs(to.Z - enemy.Position.Z) <= 1) continue;
+            if (IsEmpty(to) && (to.Z == 0 || IsSolid(to with { Z = to.Z - 1 }))) return true;
+        }
+
+        // Use the usual legal targets and physics, but never adjudicate a
+        // second draw inside these probes. Count the actual landing of a hop.
+        var probe = CloneForSimulation();
+        probe._testingKingEscape = true;
+        probe.SelectedId = king.Id;
+        foreach (var move in probe.MoveOptions())
+        {
+            var next = probe.CloneForSimulation();
+            next.Plane = move.Plane;
+            var moved = next.Pieces[mover];
+            var opponent = next.Pieces[1 - mover];
+            next.ApplyGeneratedMove(moved, move.Target, split: false);
+            if (next.Winner == Turn) return true;
+            if (next.Winner is not null || KingAttacks(opponent, moved.Position)) continue;
+            if (moved.Position != king.Position || opponent.Position != enemy.Position ||
+                moved.Promoted != king.Promoted || opponent.Promoted != enemy.Promoted ||
+                next.LastTerrainChanges.Count != 0) return true;
+        }
+        return false;
     }
 
     public bool Promote(PieceKind kind)
     {
-        if (kind is not (PieceKind.Queen or PieceKind.Rook or PieceKind.Bishop or PieceKind.Knight or PieceKind.Trishop) ||
+        if (IsGameOver || kind is not (PieceKind.Queen or PieceKind.Rook or PieceKind.Bishop or PieceKind.Knight or PieceKind.Trishop) ||
             PendingPromotionPieceId is not { } pieceId) return false;
         var pawn = Pieces.FirstOrDefault(piece => piece.Id == pieceId && piece.Kind == PieceKind.Pawn);
         if (pawn is null) return false;
@@ -1352,6 +1479,7 @@ public sealed class TerrariumModel
         Turn = snapshot.Turn;
         Plane = snapshot.Plane;
         Winner = snapshot.Winner;
+        KingTurnsRemaining = snapshot.KingTurnsRemaining;
         Message = "Move undone.";
         SelectedId = snapshot.SelectedId;
         EnPassantPawnId = snapshot.EnPassantPawnId;
@@ -1366,7 +1494,7 @@ public sealed class TerrariumModel
 
     private void PushHistory() => _history.Add(new Snapshot((bool[,,])Solids.Clone(), (bool[,,])Mines.Clone(),
         new HashSet<Int3>(RevealedClues), ScanObservations.Select(observation => observation.Clone()).ToList(),
-        new HashSet<Int3>(CavernProtected), new HashSet<Int3>(DisturbedTerrain), Pieces.Select(p => p.Clone()).ToList(), Turn, Plane, Winner, Message, SelectedId,
+        new HashSet<Int3>(CavernProtected), new HashSet<Int3>(DisturbedTerrain), Pieces.Select(p => p.Clone()).ToList(), Turn, Plane, Winner, KingTurnsRemaining, Message, SelectedId,
         EnPassantPawnId, EnPassantTarget, PendingPromotionPieceId, _nextId));
 
     internal TerrariumModel HistoricalPosition(int move)
@@ -1380,7 +1508,8 @@ public sealed class TerrariumModel
             MinesweeperEnabled = MinesweeperEnabled,
             Pieces = snapshot.Pieces.Select(piece => piece.Clone()).ToList(),
             Turn = snapshot.Turn,
-            Winner = snapshot.Winner
+            Winner = snapshot.Winner,
+            KingTurnsRemaining = snapshot.KingTurnsRemaining
         };
     }
 

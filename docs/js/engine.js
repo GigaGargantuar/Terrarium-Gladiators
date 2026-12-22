@@ -1,3 +1,5 @@
+import { defenderDistance } from "./endgame.js";
+
 export const Side = Object.freeze({ WHITE: "White", BLACK: "Black" });
 export const Kind = Object.freeze({
   PAWN: "Pawn", KNIGHT: "Knight", BISHOP: "Bishop",
@@ -11,6 +13,7 @@ export const BOARD_WIDTH = 8;
 export const BOARD_HEIGHT = 24;
 export const BOARD_VOLUME = BOARD_WIDTH * BOARD_WIDTH * BOARD_HEIGHT;
 const terrainHeight = 8;
+const kingTurnLimit = 2 * 50;
 
 export const v = (x, y, z) => ({ x, y, z });
 export const solidIndex = (x, y, z) => (x * BOARD_WIDTH + y) * BOARD_HEIGHT + z;
@@ -19,6 +22,7 @@ const add = (a, b) => v(a.x + b.x, a.y + b.y, a.z + b.z);
 const sub = (a, b) => v(a.x - b.x, a.y - b.y, a.z - b.z);
 const mul = (a, n) => v(a.x * n, a.y * n, a.z * n);
 const eq = (a, b) => !!a && !!b && a.x === b.x && a.y === b.y && a.z === b.z;
+const distance = (a, b) => Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y), Math.abs(a.z - b.z));
 const key = p => `${p.x},${p.y},${p.z}`;
 const clonePiece = p => ({
   id: p.id, side: p.side, kind: p.kind, position: { ...p.position }, hasMoved: p.hasMoved,
@@ -61,6 +65,12 @@ function canMergeGenerals(mover, occupant, components = mover.generalComponents)
     && (components & occupant.generalComponents) === 0;
 }
 
+function kingAttacks(king, cell) {
+  const { x, y, z } = sub(cell, king.position);
+  return Math.max(Math.abs(x), Math.abs(y), Math.abs(z)) === 1
+    && (king.promoted || x === 0 || y === 0 || z === 0);
+}
+
 export class TerrariumModel {
   constructor(initialize = true, minesweeperEnabled = false) {
     this.solids = new Uint8Array(BOARD_VOLUME);
@@ -101,6 +111,7 @@ export class TerrariumModel {
     this.turn = Side.WHITE;
     this.plane = Plane.XY;
     this.winner = null;
+    this.kingTurnsRemaining = null;
     this.selectedId = null;
     this.enPassantPawnId = null;
     this.enPassantTarget = null;
@@ -176,6 +187,7 @@ export class TerrariumModel {
     copy.cavernProtected = new Set(this.cavernProtected??[]);copy.disturbedTerrain=new Set(this.disturbedTerrain??[]);
     copy.pieces = this.pieces.map(clonePiece);
     copy.turn = this.turn; copy.plane = this.plane; copy.winner = this.winner;
+    copy.kingTurnsRemaining = this.kingTurnsRemaining;
     copy.message = this.message; copy.selectedId = this.selectedId;
     copy.enPassantPawnId = this.enPassantPawnId;
     copy.enPassantTarget = this.enPassantTarget && { ...this.enPassantTarget };
@@ -191,16 +203,71 @@ export class TerrariumModel {
     return copy;
   }
 
+  get onlyKings() {
+    return this.pieces.length === 2 && this.pieces.every(p => p.kind === Kind.KING)
+      && this.pieces[0].side !== this.pieces[1].side;
+  }
+
+  // Count individual turns. The last capture starts the promotion clock; the
+  // first King promotion starts a fresh mate clock without spending a turn.
+  get kingTurnsRemaining() {
+    if (this.winner || !this.onlyKings || this.pieces.every(p => p.promoted)) return null;
+    return this._kingTurnsRemaining ?? kingTurnLimit;
+  }
+  set kingTurnsRemaining(value) { this._kingTurnsRemaining = value; }
+
+  get drawReason() {
+    if (this.winner || this.pendingPromotionPieceId != null || this.probingEscape || !this.onlyKings) return null;
+    const [a, b] = this.pieces;
+    if (a.promoted && b.promoted) return "Insufficient mating material";
+    const [king, enemy] = a.side === this.turn ? [a, b] : [b, a];
+    const hasEscape = this.hasKingEscape(king, enemy);
+    if (!hasEscape && !kingAttacks(enemy, king.position)) return "Stalemate";
+    if (hasEscape && this.kingTurnsRemaining === 0) return "50-move limit";
+    return null;
+  }
+  get isDraw() { return this.drawReason !== null; }
+  get isGameOver() { return !!this.winner || this.isDraw; }
+
+  hasKingEscape(king, enemy) {
+    // A supported step out of even a promoted king's reach needs no simulation.
+    const { x, y, z } = king.position;
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+      if (!dx && !dy) continue;
+      const cell = v(x + dx, y + dy, z);
+      if (distance(cell, enemy.position) > 1 && this.isEmpty(cell)
+          && (z === 0 || this.solidAt(cell.x, cell.y, z - 1))) return true;
+    }
+
+    // Resolve the actual landing without recursively adjudicating each probe.
+    const probe = this.cloneForSimulation();
+    probe.probingEscape = true;
+    for (const move of generateMoves(probe, king.side)) {
+      const next = probe.cloneForSimulation();
+      next.probingEscape = true;
+      next.plane = move.plane;
+      const moved = next.pieces.find(p => p.id === king.id);
+      next.applyGeneratedMove(moved, move.target);
+      if (next.winner === king.side) return true;
+      if (next.winner) continue;
+      const opponent = next.pieces.find(p => p.id === enemy.id);
+      if (kingAttacks(opponent, moved.position)) continue;
+      // A vertical hop that settles back without changing anything is a pass.
+      if (!eq(king.position, moved.position) || !eq(enemy.position, opponent.position) || next.lastTerrainChanges.length
+          || !!moved.promoted !== !!king.promoted || !!opponent.promoted !== !!enemy.promoted) return true;
+    }
+    return false;
+  }
   get selected() { return this.pieces.find(p => p.id === this.selectedId) ?? null; }
-  setPlane(plane) { this.plane = plane; this.message = `Movement plane rotated to ${plane}.`; }
+  setPlane(plane) { this.plane = plane; if (!this.isGameOver) this.message = `Movement plane rotated to ${plane}.`; }
   select(id) {
     const piece = this.pieces.find(p => p.id === id);
-    if (!piece || this.winner) return false;
+    if (!piece || this.isGameOver) return false;
     if (piece.side !== this.turn) { this.message = `It is ${this.turn}'s turn.`; return false; }
     this.selectedId = id; this.message = `${piece.side} ${piece.kind} selected.`; return true;
   }
   clearSelection() { this.selectedId = null; }
-  toggleCellMark(cell,mineFlag){if(!this.minesweeperEnabled||!TerrariumModel.isInside(cell)||this.pieceAt(cell))return false;const encoded=key(cell),selected=mineFlag?this.mineFlags:this.safeMarks,other=mineFlag?this.safeMarks:this.mineFlags;other.delete(encoded);const enabled=!selected.has(encoded);if(enabled)selected.add(encoded);else selected.delete(encoded);this.message=enabled?`${TerrariumModel.cellName(cell)} marked ${mineFlag?"as a suspected mine":"safe to reveal"}. Marking is free.`:`Marker removed from ${TerrariumModel.cellName(cell)}.`;return true}
+  toggleCellMark(cell,mineFlag){if(!this.minesweeperEnabled||this.isGameOver||!TerrariumModel.isInside(cell)||this.pieceAt(cell))return false;const encoded=key(cell),selected=mineFlag?this.mineFlags:this.safeMarks,other=mineFlag?this.safeMarks:this.mineFlags;other.delete(encoded);const enabled=!selected.has(encoded);if(enabled)selected.add(encoded);else selected.delete(encoded);this.message=enabled?`${TerrariumModel.cellName(cell)} marked ${mineFlag?"as a suspected mine":"safe to reveal"}. Marking is free.`:`Marker removed from ${TerrariumModel.cellName(cell)}.`;return true}
 
   static isInside(p) { return inArena(p.x, p.y, p.z); }
   pieceAt(p) { return this.pieces.find(piece => eq(piece.position, p)) ?? null; }
@@ -208,7 +275,7 @@ export class TerrariumModel {
   isEmpty(p) { return TerrariumModel.isInside(p) && !this.isSolid(p) && !this.pieceAt(p); }
 
   legalMoves(piece = this.selected, includeCastling = true, split = false) {
-    if (!piece || this.winner) return [];
+    if (!piece || this.isGameOver) return [];
     if (piece.kind === Kind.GENERAL) return this.generalMoves(piece, split);
     if (split) return [];
     const result = [];
@@ -230,7 +297,7 @@ export class TerrariumModel {
 
   visibleMoves(filters = new Set(), split = false) {
     const piece = this.selected;
-    if (!piece || this.winner || this.pendingPromotionPieceId != null) return [];
+    if (!piece || this.isGameOver || this.pendingPromotionPieceId != null) return [];
 
     const all = filters.size === 0;
     const only3D = filters.has(TRUE_3D);
@@ -310,7 +377,7 @@ export class TerrariumModel {
     if(pattern==="plane-diagonal"){const directions=[];for(const x of[-1,0,1])for(const y of[-1,0,1])for(const z of[-1,0,1])if(Math.abs(x)+Math.abs(y)+Math.abs(z)===2)directions.push(v(x,y,z));return directions}
     return this.spaceDiagonalDirections();
   }
-  scout(pattern){const piece=this.selected;if(!this.minesweeperEnabled||!piece||!this.scoutPatterns(piece).includes(pattern)||this.winner)return null;const cells=this.scanDirections(piece,pattern).map(direction=>add(piece.position,direction)).filter(TerrariumModel.isInside),encodedCells=[...new Set(cells.map(key))],mineCount=cells.filter(cell=>this.mineAt(cell.x,cell.y,cell.z)).length;
+  scout(pattern){const piece=this.selected;if(!this.minesweeperEnabled||!piece||!this.scoutPatterns(piece).includes(pattern)||this.isGameOver)return null;const cells=this.scanDirections(piece,pattern).map(direction=>add(piece.position,direction)).filter(TerrariumModel.isInside),encodedCells=[...new Set(cells.map(key))],mineCount=cells.filter(cell=>this.mineAt(cell.x,cell.y,cell.z)).length;
     this.scanObservations=(this.scanObservations??[]).filter(observation=>!(observation.side===piece.side&&eq(observation.origin,piece.position)&&observation.pattern===pattern));this.scanObservations.push({side:piece.side,origin:{...piece.position},pattern,cells:encodedCells,mineCount});
     this.message=`${piece.side} ${piece.kind} scouted ${pattern}: ${mineCount} mine(s). Scouting is free.`;return mineCount;
   }
@@ -439,10 +506,21 @@ export class TerrariumModel {
   }
 
   tryMove(target, requestedSplit = false) {
-    this.lastFalls=[];this.lastTerrainChanges=[];this.lastPieceRemovals=[]; let piece=this.selected;
+    if (this.isGameOver) return false;
+    this.lastFalls=[];this.lastTerrainChanges=[];this.lastPieceRemovals=[]; const piece=this.selected;
     if(!piece||this.pendingPromotionPieceId!=null||!this.legalMoves(piece,true,requestedSplit).some(p=>eq(p,target))){this.message="That cell is not reachable.";return false;}
+    this.pushHistory();
+    return this.applyGeneratedMove(piece, target, requestedSplit);
+  }
+
+  // Search applies moves generated on an identical position to fresh clones.
+  // Share all rule resolution without validating twice or retaining undo data.
+  applyGeneratedMove(piece, target, requestedSplit = false) {
+    const promotionClockWasRunning = this.onlyKings && this.pieces.every(candidate => !candidate.promoted);
+    const remaining = this.kingTurnsRemaining;
+    if (remaining != null) this.kingTurnsRemaining = remaining - 1;
     const split = this.splitsGeneralOnMove(piece, target, requestedSplit);
-    this.pushHistory(); const from={...piece.position},events=[],excavating=this.isSolid(target);let destination={...target};
+    const from={...piece.position},events=[],excavating=this.isSolid(target);let destination={...target};
     const captured = excavating ? null : this.moveOccupant(piece, target, split);
     const previousTarget=this.enPassantTarget;this.enPassantPawnId=null;this.enPassantTarget=null;
     if (split) piece = this.detachGeneral(piece, target);
@@ -459,7 +537,7 @@ export class TerrariumModel {
           if (!this.winner) this.resolveGravity(events);
         }
         if (!this.winner) this.message = events.join("  ");
-        return this.finishMove();
+        return this.finishMove(promotionClockWasRunning);
       }
     } else {
       if (canMergeGenerals(piece, captured)) {
@@ -483,14 +561,15 @@ export class TerrariumModel {
     if(transported)events.push(`${transported+1}-piece section moved together.`);if(transport.knockedOff)events.push(`${piece.kind===Kind.KNIGHT?"An obstruction left":"An obstruction knocked"} ${transport.knockedOff} tower piece(s) behind!`);
     if(castling){const direction=Math.sign(target.x-from.x),rookFrom=v(direction<0?0:7,from.y,from.z),rook=this.pieceAt(rookFrom);if(rook){const rookTo=v(target.x-direction,from.y,from.z);rook.position=rookTo;rook.hasMoved=true;this.lastFalls.push({pieceId:rook.id,side:rook.side,kind:rook.kind,from:rookFrom,to:rookTo,perished:false,startsWithMove:true});events.push(direction>0?"Castled kingside.":"Castled queenside.");}}
     if(piece.kind===Kind.PAWN&&this.plane===Plane.XY&&from.z===target.z&&Math.abs(target.y-from.y)===2){this.enPassantPawnId=piece.id;this.enPassantTarget=v(from.x,(from.y+target.y)/2,from.z);}
-    if(this.winner)return this.finishMove();
+    if(this.winner)return this.finishMove(promotionClockWasRunning);
     this.resolveGravity(events,releases?piece.id:null);
+    if(this.winner)return this.finishMove(promotionClockWasRunning);
     if(this.pieces.includes(piece)&&piece.kind===Kind.PAWN&&this.onEnemyBackRank(piece)){this.pendingPromotionPieceId=piece.id;events.push("Pawn reached the far rank — choose a promotion, then return it home to awaken true-3D movement.");}
     for(const candidate of this.pieces)if(candidate.kind!==Kind.PAWN&&candidate.kind!==Kind.GENERAL&&!candidate.promoted&&(candidate.pawnOrigin?this.onOwnHomeRank(candidate):this.onEnemyBackRank(candidate))){candidate.promoted=true;events.push(candidate.pawnOrigin?`${candidate.side} ${candidate.kind} returned home and awakened its true-3D movement.`:`${candidate.side} ${candidate.kind} awakened its true-3D movement.`)}
     const plane = piece.kind === Kind.GENERAL ? "" : ` on ${this.plane}`;
     const moved=excavating&&piece.kind!==Kind.GENERAL?`${piece.side} ${piece.kind} excavated along ${this.plane}.`:`${piece.side} ${piece.kind}${split?" split":""}: ${TerrariumModel.cellName(from)} → ${TerrariumModel.cellName(target)}${plane}.`;
-    if (!this.winner) this.message=events.length?`${moved}  ${events.join("  ")}`:moved;
-    return this.finishMove();
+    this.message=events.length?`${moved}  ${events.join("  ")}`:moved;
+    return this.finishMove(promotionClockWasRunning);
   }
 
   detachGeneral(source, target) {
@@ -510,10 +589,34 @@ export class TerrariumModel {
     this.destroyPiece(ally, "");
   }
 
-  finishMove(){this.selectedId=null;if(!this.winner&&this.pendingPromotionPieceId==null)this.turn=other(this.turn);return true;}
+  finishMove(promotionClockWasRunning = false) {
+    this.selectedId = null;
+    if (promotionClockWasRunning && this.onlyKings && this.pieces.some(piece => piece.promoted)
+        && !this.pieces.every(piece => piece.promoted)) this.kingTurnsRemaining = kingTurnLimit;
+    if (!this.winner && this.pendingPromotionPieceId == null) {
+      this.turn = other(this.turn);
+      if (!this.probingEscape && this.onlyKings) {
+        const [king, enemy] = this.pieces[0].side === this.turn ? this.pieces : [...this.pieces].reverse();
+        if (king.promoted && enemy.promoted) {
+          this.message = "Draw — insufficient mating material.";
+        } else {
+          const hasEscape = this.hasKingEscape(king, enemy);
+          if (!hasEscape && kingAttacks(enemy, king.position)) {
+            this.winner = enemy.side;
+            this.message = `${king.side} is checkmated. ${enemy.side} wins!`;
+          } else {
+            const reason = !hasEscape ? "Stalemate"
+              : this.kingTurnsRemaining === 0 ? "50-move limit" : null;
+            if (reason) this.message = `Draw — ${reason.toLowerCase()}.`;
+          }
+        }
+      }
+    }
+    return true;
+  }
   onEnemyBackRank(piece){return piece.side===Side.WHITE?piece.position.y===7:piece.position.y===0}
   onOwnHomeRank(piece){return piece.side===Side.WHITE?piece.position.y===0:piece.position.y===7}
-  promote(kind){if(![Kind.QUEEN,Kind.ROOK,Kind.BISHOP,Kind.KNIGHT,Kind.TRISHOP].includes(kind)||this.pendingPromotionPieceId==null)return false;const pawn=this.pieces.find(p=>p.id===this.pendingPromotionPieceId&&p.kind===Kind.PAWN);if(!pawn)return false;pawn.kind=kind;pawn.promoted=false;pawn.pawnOrigin=true;this.pendingPromotionPieceId=null;this.message=`${pawn.side} Pawn promoted to ${kind}. Return it to its own home rank to awaken true-3D movement.`;if(!this.winner)this.turn=other(this.turn);return true;}
+  promote(kind){if(this.isGameOver||![Kind.QUEEN,Kind.ROOK,Kind.BISHOP,Kind.KNIGHT,Kind.TRISHOP].includes(kind)||this.pendingPromotionPieceId==null)return false;const pawn=this.pieces.find(p=>p.id===this.pendingPromotionPieceId&&p.kind===Kind.PAWN);if(!pawn)return false;pawn.kind=kind;pawn.promoted=false;pawn.pawnOrigin=true;this.pendingPromotionPieceId=null;this.message=`${pawn.side} Pawn promoted to ${kind}. Return it to its own home rank to awaken true-3D movement.`;this.turn=other(this.turn);return true;}
 
   removeTerrain(p,events,pieceId=null,contact=p){if(!this.isSolid(p))return false;this.setSolid(p.x,p.y,p.z,false);this.lastTerrainChanges?.push({cell:{...p},solid:false,pieceId,contact:{...contact}});this.disturbedTerrain?.add(key(p));this.revealedClues?.add(key(p));if(this.mineAt(p.x,p.y,p.z))this.detonateMine(p,events,pieceId,contact);return true}
   detonateMine(p,events,sourcePieceId=null,contact=p){this.mines[this.solidIndex(p.x,p.y,p.z)]=0;let casualties=0;
@@ -690,8 +793,45 @@ export class TerrariumModel {
   findSupportZ(x,y,startZ,excludedId=null){for(let z=startZ;z>=0;z--){if(this.solidAt(x,y,z))return z;const occupant=this.pieceAt(v(x,y,z));if(occupant&&occupant.id!==excludedId)return z;}return -1;}
   destroyPiece(piece,reason){this.pieces=this.pieces.filter(p=>p!==piece);if(piece.kind===Kind.KING){this.winner=other(piece.side);this.message=`${reason}  ${this.winner} wins!`;}}
 
-  pushHistory(){this.history.push({solids:this.solids.slice(),mines:this.mines?.slice(),revealedClues:[...(this.revealedClues??[])],scanObservations:(this.scanObservations??[]).map(observation=>({...observation,origin:{...observation.origin},cells:[...observation.cells]})),cavernProtected:[...(this.cavernProtected??[])],disturbedTerrain:[...(this.disturbedTerrain??[])],pieces:this.pieces.map(clonePiece),turn:this.turn,plane:this.plane,winner:this.winner,message:this.message,selectedId:this.selectedId,enPassantPawnId:this.enPassantPawnId,enPassantTarget:this.enPassantTarget&&{...this.enPassantTarget},pendingPromotionPieceId:this.pendingPromotionPieceId,nextId:this.nextId});}
-  undo(){const s=this.history.pop();if(!s)return false;this.solids=s.solids.slice();this.mines=s.mines?.slice()??new Uint8Array(BOARD_VOLUME);this.revealedClues=new Set(s.revealedClues??[]);this.scanObservations=(s.scanObservations??[]).map(observation=>({...observation,origin:{...observation.origin},cells:[...observation.cells]}));this.cavernProtected=new Set(s.cavernProtected??[]);this.disturbedTerrain=new Set(s.disturbedTerrain??[]);this.pieces=s.pieces.map(clonePiece);this.turn=s.turn;this.plane=s.plane;this.winner=s.winner;this.message="Move undone.";this.selectedId=s.selectedId;this.enPassantPawnId=s.enPassantPawnId;this.enPassantTarget=s.enPassantTarget&&{...s.enPassantTarget};this.pendingPromotionPieceId=s.pendingPromotionPieceId;this.nextId=s.nextId;this.lastFalls=[];this.lastTerrainChanges=[];this.lastPieceRemovals=[];return true;}
+  pushHistory() {
+    this.history.push({
+      solids: this.solids.slice(), mines: this.mines?.slice(), revealedClues: [...(this.revealedClues ?? [])],
+      scanObservations: (this.scanObservations ?? []).map(observation =>
+        ({ ...observation, origin: { ...observation.origin }, cells: [...observation.cells] })),
+      cavernProtected: [...(this.cavernProtected ?? [])], disturbedTerrain: [...(this.disturbedTerrain ?? [])],
+      pieces: this.pieces.map(clonePiece), turn: this.turn, plane: this.plane, winner: this.winner,
+      kingTurnsRemaining: this.kingTurnsRemaining, message: this.message, selectedId: this.selectedId,
+      enPassantPawnId: this.enPassantPawnId, enPassantTarget: this.enPassantTarget && { ...this.enPassantTarget },
+      pendingPromotionPieceId: this.pendingPromotionPieceId, nextId: this.nextId,
+    });
+  }
+
+  undo() {
+    const s = this.history.pop();
+    if (!s) return false;
+    this.solids = s.solids.slice();
+    this.mines = s.mines?.slice() ?? new Uint8Array(BOARD_VOLUME);
+    this.revealedClues = new Set(s.revealedClues ?? []);
+    this.scanObservations = (s.scanObservations ?? []).map(observation =>
+      ({ ...observation, origin: { ...observation.origin }, cells: [...observation.cells] }));
+    this.cavernProtected = new Set(s.cavernProtected ?? []);
+    this.disturbedTerrain = new Set(s.disturbedTerrain ?? []);
+    this.pieces = s.pieces.map(clonePiece);
+    this.turn = s.turn;
+    this.plane = s.plane;
+    this.winner = s.winner;
+    this.kingTurnsRemaining = s.kingTurnsRemaining;
+    this.message = "Move undone.";
+    this.selectedId = s.selectedId;
+    this.enPassantPawnId = s.enPassantPawnId;
+    this.enPassantTarget = s.enPassantTarget && { ...s.enPassantTarget };
+    this.pendingPromotionPieceId = s.pendingPromotionPieceId;
+    this.nextId = s.nextId;
+    this.lastFalls = [];
+    this.lastTerrainChanges = [];
+    this.lastPieceRemovals = [];
+    return true;
+  }
   surfaceZ(x,y){for(let z=BOARD_HEIGHT-1;z>=0;z--)if(this.solidAt(x,y,z))return z;return -1;}
   predictedFall(p){if(this.selected?.kind===Kind.GENERAL||!TerrariumModel.isInside(p))return 0;const support=this.findSupportZ(p.x,p.y,p.z-1,this.selectedId);return Math.max(0,p.z-(support+1));}
 
@@ -757,7 +897,7 @@ function deduceMineKnowledge(position){
 }
 
 export function prepareBotTurn(position){
-  if(!position.minesweeperEnabled||position.winner)return;
+  if(!position.minesweeperEnabled||position.isGameOver)return;
   const originalSelection=position.selectedId,side=position.turn;let scans=0;
   for(const piece of position.pieces.filter(piece=>piece.side===side)){if(!position.select(piece.id))continue;for(const pattern of [...position.scoutPatterns(piece)])if(position.scout(pattern)!==null)scans++}
   deduceMineKnowledge(position);if(originalSelection==null||!position.select(originalSelection))position.clearSelection();
@@ -769,9 +909,80 @@ function pieceValue(piece) {
   if (piece.kind !== Kind.GENERAL) return pieceValues[piece.kind];
   return 200 * generalPatterns.filter(([mask]) => piece.generalComponents & mask).length;
 }
-function material(position,side){return position.pieces.filter(p=>p.side===side).reduce((sum,p)=>sum+pieceValue(p),0);}
-function preservationPenalty(root,position,botSide){const opponent=other(botSide),ownLoss=material(root,botSide)-material(position,botSide),opponentLoss=material(root,opponent)-material(position,opponent);return Math.max(0,ownLoss-opponentLoss)*3;}
-function evaluate(position, botSide){if(position.winner===botSide)return 1e6;if(position.winner===other(botSide))return-1e6;return position.pieces.reduce((score,p)=>{const sign=p.side===botSide?1:-1,center=14-Math.abs(p.position.x*2-7)-Math.abs(p.position.y*2-7),adv=p.kind===Kind.PAWN?(p.side===Side.WHITE?p.position.y:7-p.position.y):0;return score+sign*(pieceValue(p)+(p.kind===Kind.KING?center:center*2)+adv*6);},0);}
+const mateScore = 1_000_000;
+const center = p => 14 - Math.abs(2 * p.x - 7) - Math.abs(2 * p.y - 7);
+
+function bareKing(position, side) {
+  let king = null;
+  for (const piece of position.pieces) {
+    if (piece.side !== side) continue;
+    if (piece.kind !== Kind.KING || king) return null;
+    king = piece;
+  }
+  return king;
+}
+
+function progress(piece, hunting) {
+  if (piece.promoted) return piece.kind === Kind.KING ? 40 : 80;
+  // A pawn's new piece has to come back home to awaken its 3D moves.
+  const forward = piece.side === Side.WHITE ? piece.position.y : 7 - piece.position.y;
+  const ranks = piece.pawnOrigin ? 7 - forward : forward;
+  const weight = piece.kind === Kind.PAWN ? (hunting ? 36 : 12)
+    : piece.kind === Kind.GENERAL ? 9 : piece.kind === Kind.KING ? 1 : 5;
+  return ranks * weight;
+}
+
+function material(position, side) {
+  let own = 0, enemy = 0;
+  for (const p of position.pieces) {
+    if (p.side === side) own += pieceValue(p);
+    else enemy += pieceValue(p);
+  }
+  return { balance: own - enemy, enemy };
+}
+
+function rookPressure(pieces, target) {
+  const rook = pieces.find(p => p.kind === Kind.ROOK)?.position;
+  const king = pieces.find(p => p.kind === Kind.KING && p.side !== target.side)?.position;
+  const { x, y, z } = target.position;
+  if (rook?.z !== z || king?.z !== z) return 0;
+
+  // Cut down the rectangle behind the rook's two rays and bring our king
+  // opposite theirs, two squares away on the axis of the nearest edge.
+  const span = (line, square) => line === square ? 8 : line < square ? 7 - line : line;
+  const area = span(rook.x, x) * span(rook.y, y);
+  const dx = Math.abs(king.x - x), dy = Math.abs(king.y - y);
+  const gap = Math.min(2 * Math.min(x, 7 - x) + dy + Math.abs(dx - 2),
+                       2 * Math.min(y, 7 - y) + dx + Math.abs(dy - 2));
+  return 2 * (49 - area) + 8 * (12 - gap);
+}
+
+function evaluate(position, side, start) {
+  const { balance, enemy } = material(position, side);
+  // Simplify when ahead, only if the exchange preserves the lead.
+  const trade = start.balance >= 100 && balance >= start.balance
+    ? Math.min(60, Math.max(0, Math.floor((start.enemy - enemy) / 10))) : 0;
+  const lone = bareKing(position, other(side)) ?? bareKing(position, side);
+  let activity = 0, kingDistance = 7, supportDistance = 7;
+  for (const piece of position.pieces) {
+    const sign = piece.side === side ? 1 : -1;
+    const king = piece.kind === Kind.KING;
+    activity += sign * (center(piece.position) * (king ? 1 : 2) + progress(piece, !!lone));
+    if (lone && piece.side !== lone.side) {
+      const d = distance(piece.position, lone.position);
+      if (king) kingDistance = Math.min(kingDistance, d);
+      else supportDistance = Math.min(supportDistance, d);
+    }
+  }
+  if (lone) {
+    const pressure = 5 * (14 - center(lone.position)) + 10 * (7 - kingDistance) + 5 * (7 - supportDistance);
+    activity += lone.side === side ? -pressure : pressure;
+    if (lone.side !== side && position.pieces.length === 3) activity += rookPressure(position.pieces, lone);
+  }
+  // Charge extra for a net material loss even if the move improves activity.
+  return balance + activity + trade - 3 * Math.max(0, start.balance - balance);
+}
+
 function generateMoves(position, side) {
   const moves = [];
   const army = position.pieces.filter(piece => piece.side === side);
@@ -797,15 +1008,101 @@ function generateMoves(position, side) {
   }
   return moves;
 }
-function applyMove(position,move){const result=position.cloneForSimulation();result.plane=move.plane;if(!result.select(move.pieceId)||!result.tryMove(move.target,move.split))return null;if(result.pendingPromotionPieceId!=null)result.promote(Kind.QUEEN);return result;}
 
-export function chooseBotMove(position, replyLimit = 72){
-  if(position.winner)return null;const root=position.cloneForBotSearch(),botSide=root.turn,opponent=other(botSide),moves=generateMoves(root,botSide),analyses=[];
-  for(const move of moves){const after=applyMove(root,move);if(!after)continue;if(after.winner===botSide)return move;let worst=Infinity,hasEvaluation=false,allowsMate=false;const replies=generateMoves(after,opponent),sampleStep=replies.length>replyLimit?Math.ceil(replies.length/replyLimit):1;
-    // Every reply is simulated for king safety. Direct captures are also always
-    // scored, so reply sampling can never hide an exposed piece or bad trade.
-    for(let i=0;i<replies.length;i++){const reply=replies[i],victim=after.pieceAt(reply.target),directCapture=victim?.side===botSide||(after.enPassantTarget&&eq(after.enPassantTarget,reply.target)&&after.enPassantPawnId!=null),afterReply=applyMove(after,reply);if(!afterReply)continue;if(afterReply.winner===opponent){allowsMate=true;worst=-1e6;break;}if(directCapture||i%sampleStep===0){worst=Math.min(worst,evaluate(afterReply,botSide)-preservationPenalty(root,afterReply,botSide));hasEvaluation=true;}}
-    if(!allowsMate&&!hasEvaluation)worst=evaluate(after,botSide)-preservationPenalty(root,after,botSide);analyses.push({move,score:worst,allowsMate});
+function applyMove(position, move) {
+  const result = position.cloneForSimulation();
+  result.plane = move.plane;
+  const piece = result.pieces.find(candidate => candidate.id === move.pieceId);
+  result.applyGeneratedMove(piece, move.target, move.split);
+  if (result.pendingPromotionPieceId != null) result.promote(Kind.QUEEN);
+  return result;
+}
+
+function canFinish(position, king) {
+  // Test actual landings. An elevated ray can squash a king without ever
+  // targeting its cell, but a rider, intervening support or mine can stop it.
+  for (const move of generateMoves(position, position.turn)) {
+    const target = move.target;
+    if (target.x !== king.x || target.y !== king.y) continue;
+    if (target.z !== king.z && target.z < king.z + 3) continue;
+    if (applyMove(position, move).winner === position.turn) return true;
   }
-  if(!analyses.length)return null;const safe=analyses.filter(analysis=>!analysis.allowsMate),candidates=safe.length?safe:analyses;let best=candidates[0];for(const candidate of candidates)if(candidate.score>best.score)best=candidate;return best.move;
+  return false;
+}
+
+function formation(pieces, side) {
+  return pieces.filter(p => p.side === side).map(p =>
+    [p.id, p.kind, +!!p.promoted, p.generalComponents ?? 0, key(p.position)].join(":")).join("|");
+}
+
+function scoreReplies(after, search) {
+  const { side, opponent, start, replyLimit, recent } = search;
+  if (after.winner === opponent) return -mateScore;
+  if (after.isDraw) return 0;
+
+  const lone = bareKing(after, opponent);
+  if (lone) {
+    const plies = defenderDistance(after);
+    if (plies != null) return mateScore - plies;
+  }
+  const replies = generateMoves(after, opponent);
+  const sampleStep = Math.max(1, Math.ceil(replies.length / replyLimit));
+  const escapes = new Set();
+  let worst = Infinity, allowsDraw = false;
+  for (let i = 0; i < replies.length; i++) {
+    const reply = replies[i];
+    const next = applyMove(after, reply);
+    if (next.winner === opponent) return -mateScore;
+    if (next.winner === side) continue;
+    if (next.isDraw) { allowsDraw = true; continue; }
+    if (lone) {
+      const king = next.pieces.find(p => p.id === lone.id);
+      if (canFinish(next, king.position)) continue;
+      // Multiple planes and vertical hops can settle on the same square.
+      escapes.add(key(king.position));
+    }
+    // Sampling only applies to quiet replies. Include all captures, gravity
+    // losses, promotions and every defense by a lone king.
+    if (lone || worst === Infinity || i % sampleStep === 0 || next.pieces.length !== after.pieces.length
+        || after.pieceAt(reply.target) || next.lastPieceRemovals.length
+        || next.pieces.some((p, j) => p.kind !== after.pieces[j].kind || p.promoted !== after.pieces[j].promoted)) {
+      worst = Math.min(worst, evaluate(next, side, start));
+    }
+  }
+
+  if (!replies.length) worst = evaluate(after, side, start);
+  else if (worst === Infinity) return allowsDraw ? 0 : mateScore - 2;
+  if (lone) worst += (9 - escapes.size) * 24;
+  if (!after.lastTerrainChanges.length && after.pieces.length === search.pieceCount
+      && recent.has(formation(after.pieces, side))) worst -= lone ? 135 : 38;
+  return allowsDraw ? Math.min(worst, 0) : worst;
+}
+
+export function chooseBotMove(position, replyLimit = 72) {
+  if (position.isGameOver || position.pendingPromotionPieceId != null) return null;
+  const root = position.cloneForBotSearch();
+  const side = root.turn, opponent = other(side);
+  const history = position.recentPositions ?? position.history.slice(-12).map(s => s.pieces);
+  const recent = new Set([...history, root.pieces].map(pieces => formation(pieces, side)));
+  const start = material(root, side);
+  const search = { side, opponent, start, recent, replyLimit, pieceCount: root.pieces.length };
+
+  const branches = [];
+  for (const move of generateMoves(root, side)) {
+    const after = applyMove(root, move);
+    if (after.winner === side) return move;
+    branches.push({ move, after });
+  }
+  let best = null, bestScore = -Infinity, bestActivity = -Infinity;
+  for (const { move, after } of branches) {
+    const score = scoreReplies(after, search);
+    if (score < bestScore) continue;
+    const activity = evaluate(after, side, start);
+    if (score > bestScore || activity > bestActivity) {
+      best = move;
+      bestScore = score;
+      bestActivity = activity;
+    }
+  }
+  return best;
 }

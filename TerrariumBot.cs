@@ -8,9 +8,8 @@ namespace TerrariumGladiators;
 public readonly record struct BotMove(int PieceId, MovementPlane Plane, Int3 Target, bool Split = false);
 
 /// <summary>
-/// A deliberately small two-ply opponent. It considers every movement plane,
-/// resolves the real gravity rules for each branch, and then evaluates the
-/// position after the opponent's best immediate reply.
+/// Evaluates moves and replies with the game's terrain and gravity rules,
+/// extending the search for forced wins against a lone king.
 /// </summary>
 public sealed class TerrariumBot
 {
@@ -30,7 +29,7 @@ public sealed class TerrariumBot
 
     public void ScoutAndMark(TerrariumModel position)
     {
-        if (!position.MinesweeperEnabled || position.Winner is not null) return;
+        if (!position.MinesweeperEnabled || position.IsGameOver) return;
 
         var originalSelection = position.SelectedId;
         var side = position.Turn;
@@ -55,7 +54,7 @@ public sealed class TerrariumBot
 
     public BotMove? ChooseMove(TerrariumModel position)
     {
-        if (position.Winner is not null) return null;
+        if (position.IsGameOver || position.PendingPromotionPieceId is not null) return null;
 
         // Search only on clones so move generation cannot alter the displayed
         // movement plane, selection, message, or undo history.
@@ -71,7 +70,6 @@ public sealed class TerrariumBot
         foreach (var move in moves)
         {
             var afterMove = ApplyMove(root, move);
-            if (afterMove is null) continue;
 
             // Always take mate in one, whether it is a direct capture or a
             // king destroyed by the resulting terrain/gravity cascade.
@@ -81,30 +79,19 @@ public sealed class TerrariumBot
 
         // Root branches share no mutable state, so reply searches can use the
         // available CPU cores without complicating the model itself.
-        var analyses = branches.AsParallel()
+        var start = Material(root, botSide);
+        var analyses = branches.AsParallel().AsOrdered()
             .WithDegreeOfParallelism(Math.Max(1, Environment.ProcessorCount))
             .Select(branch =>
             {
-                var reply = EvaluateOpponentReplies(root, branch.Position, botSide, opponent);
-                return new MoveAnalysis(branch.Move, reply.Score, reply.CanMateInOne);
+                var score = EvaluateOpponentReplies(root, branch.Position, botSide, opponent, start);
+                // In otherwise equal lines, prefer developing or promoting.
+                var tieBreak = Evaluate(branch.Position, botSide, start);
+                return (branch.Move, Score: score, TieBreak: tieBreak);
             })
             .ToList();
 
-        if (analyses.Count == 0) return null;
-
-        // If at least one move prevents mate in one, never choose a move that
-        // permits it. If all moves lose, retain the shallow search's best try.
-        var safe = analyses.Where(analysis => !analysis.AllowsMateInOne).ToList();
-        var candidates = safe.Count > 0 ? safe : analyses;
-        return candidates
-            .OrderByDescending(analysis => analysis.Score)
-            .ThenBy(analysis => analysis.Move.PieceId)
-            .ThenBy(analysis => analysis.Move.Plane)
-            .ThenBy(analysis => analysis.Move.Target.X)
-            .ThenBy(analysis => analysis.Move.Target.Y)
-            .ThenBy(analysis => analysis.Move.Target.Z)
-            .ThenBy(analysis => analysis.Move.Split)
-            .First().Move;
+        return analyses.MaxBy(analysis => (analysis.Score, analysis.TieBreak)).Move;
     }
 
     private static void DeduceMineKnowledge(TerrariumModel position)
@@ -191,78 +178,160 @@ public sealed class TerrariumBot
         return constraints;
     }
 
-    private static ReplyAnalysis EvaluateOpponentReplies(
-        TerrariumModel root, TerrariumModel position, Side botSide, Side opponent)
+    private static int EvaluateOpponentReplies(
+        TerrariumModel root, TerrariumModel position, Side botSide, Side opponent, (int Balance, int Enemy) start)
     {
-        var replies = GenerateMoves(position, opponent);
-        if (replies.Count == 0)
-            return new ReplyAnalysis(
-                Evaluate(position, botSide) - PreservationPenalty(root, position, botSide), false);
+        if (position.Winner == opponent) return -MateScore;
+        if (position.IsDraw) return 0;
+        var defender = BareKing(position, opponent);
+        if (defender is not null && Endgame.DefenderDistance(position) is { } distance)
+            return MateScore - distance;
 
+        var escapes = new HashSet<Int3>();
         var worstScore = int.MaxValue;
-        var canMateInOne = false;
+        var canDraw = false;
+        var replies = GenerateMoves(position, opponent);
         foreach (var reply in replies)
         {
             var afterReply = ApplyMove(position, reply);
-            if (afterReply is null) continue;
-
-            // Material lost beyond what the opponent lost is penalized again.
-            // This makes the bot actively rescue attacked pieces and decline
-            // exchanges where it gives up the more valuable side of the trade.
-            var score = Evaluate(afterReply, botSide) -
-                        PreservationPenalty(root, afterReply, botSide);
-            if (afterReply.Winner == opponent)
+            if (afterReply.Winner == opponent) return -MateScore;
+            if (afterReply.Winner == botSide) continue;
+            if (afterReply.IsDraw)
             {
-                canMateInOne = true;
-                score = -MateScore;
+                canDraw = true;
+                continue;
             }
-            worstScore = Math.Min(worstScore, score);
+            if (defender is not null)
+            {
+                // Several king steps can fall to the same cell. Score every
+                // resulting position but count the escape square only once.
+                var king = afterReply.Pieces.First(piece => piece.Id == defender.Id);
+                if (CanFinish(afterReply, botSide, king.Position)) continue;
+                escapes.Add(king.Position);
+            }
+            worstScore = Math.Min(worstScore, Evaluate(afterReply, botSide, start));
         }
 
-        return new ReplyAnalysis(
-            worstScore == int.MaxValue
-                ? Evaluate(position, botSide) - PreservationPenalty(root, position, botSide)
-                : worstScore,
-            canMateInOne);
+        if (replies.Count == 0) worstScore = Evaluate(position, botSide, start);
+        if (worstScore == int.MaxValue) return canDraw ? 0 : MateScore - 2;
+        if (defender is not null) worstScore += (9 - escapes.Count) * 24;
+        if (RepeatsFormation(root, position, botSide)) worstScore -= defender is null ? 38 : 135;
+        return canDraw ? Math.Min(0, worstScore) : worstScore;
     }
 
-    private static int PreservationPenalty(
-        TerrariumModel root, TerrariumModel position, Side botSide)
+    private static bool CanFinish(TerrariumModel position, Side attacker, Int3 king)
     {
-        var opponent = Other(botSide);
-        var ownLoss = Material(root, botSide) - Material(position, botSide);
-        var opponentLoss = Material(root, opponent) - Material(position, opponent);
-        return Math.Max(0, ownLoss - opponentLoss) * 3;
+        // A landing over the king can squash it. Let gravity resolve the
+        // actual impact, including any intervening pieces or Generals.
+        foreach (var move in GenerateMoves(position, attacker))
+            if (move.Target.X == king.X && move.Target.Y == king.Y &&
+                (move.Target.Z == king.Z || move.Target.Z >= king.Z + 3) &&
+                ApplyMove(position, move).Winner == attacker)
+                return true;
+        return false;
     }
 
-    private static int Material(TerrariumModel position, Side side) =>
-        position.Pieces.Where(piece => piece.Side == side)
-            .Sum(Value);
+    private static bool RepeatsFormation(TerrariumModel root, TerrariumModel position, Side side)
+    {
+        if (position.LastTerrainChanges.Count > 0 || position.Pieces.Count != root.Pieces.Count) return false;
+
+        static IEnumerable<(int, PieceKind, Int3, bool, GeneralComponent)> Formation(
+            IEnumerable<ChessPiece> pieces, Side side) =>
+            pieces.Where(p => p.Side == side)
+                .Select(p => (p.Id, p.Kind, p.Position, p.Promoted, p.GeneralComponents));
+
+        var current = Formation(position.Pieces, side).ToArray();
+        return Formation(root.Pieces, side).SequenceEqual(current) ||
+               root.RecentPositions.Any(pieces => Formation(pieces, side).SequenceEqual(current));
+    }
+
+    private static (int Balance, int Enemy) Material(TerrariumModel position, Side side)
+    {
+        int own = 0, enemy = 0;
+        foreach (var piece in position.Pieces)
+        {
+            if (piece.Side == side) own += Value(piece);
+            else enemy += Value(piece);
+        }
+        return (own - enemy, enemy);
+    }
 
     private static int Value(ChessPiece piece) => piece.Kind == PieceKind.General
         ? 200 * BitOperations.PopCount((uint)piece.GeneralComponents)
         : PieceValues[piece.Kind];
 
-    private static int Evaluate(TerrariumModel position, Side botSide)
+    private static ChessPiece? BareKing(TerrariumModel position, Side side)
     {
-        if (position.Winner == botSide) return MateScore;
-        if (position.Winner == Other(botSide)) return -MateScore;
+        ChessPiece? king = null;
+        foreach (var piece in position.Pieces)
+        {
+            if (piece.Side != side) continue;
+            if (piece.Kind != PieceKind.King || king is not null) return null;
+            king = piece;
+        }
+        return king;
+    }
 
-        var score = 0;
+    private static int Center(Int3 p) => 14 - Math.Abs(p.X * 2 - 7) - Math.Abs(p.Y * 2 - 7);
+
+    private static int Distance(Int3 a, Int3 b) => Math.Min(7,
+        Math.Max(Math.Abs(a.X - b.X), Math.Max(Math.Abs(a.Y - b.Y), Math.Abs(a.Z - b.Z))));
+
+    private static int RookPressure(TerrariumModel position, Side side, Int3 defender)
+    {
+        if (position.Pieces.Count != 3 ||
+            position.Pieces.Find(p => p.Side == side && p.Kind == PieceKind.Rook)?.Position is not { } rook ||
+            position.Pieces.Find(p => p.Side == side && p.Kind == PieceKind.King)?.Position is not { } king ||
+            rook.Z != defender.Z || king.Z != defender.Z) return 0;
+
+        // Shrink the rectangle beyond the rook's rank and file. Bring our
+        // king into opposition, two steps from the defender on its way to an edge.
+        static int Span(int line, int square) => line == square ? 8 : line < square ? 7 - line : line;
+        var area = Span(rook.X, defender.X) * Span(rook.Y, defender.Y);
+        var dx = Math.Abs(king.X - defender.X);
+        var dy = Math.Abs(king.Y - defender.Y);
+        var gap = Math.Min(
+            2 * Math.Min(defender.X, 7 - defender.X) + dy + Math.Abs(dx - 2),
+            2 * Math.Min(defender.Y, 7 - defender.Y) + dx + Math.Abs(dy - 2));
+        return 2 * (49 - area) + 8 * (12 - gap);
+    }
+
+    private static int Evaluate(TerrariumModel position, Side botSide, (int Balance, int Enemy) start)
+    {
+        var (balance, enemy) = Material(position, botSide);
+        var score = balance - 3 * Math.Max(0, start.Balance - balance);
+        // Simplify when ahead, only if the exchange preserves the lead.
+        if (start.Balance >= 100 && balance >= start.Balance)
+            score += Math.Clamp((start.Enemy - enemy) / 10, 0, 60);
+        var bare = BareKing(position, Side.White) ?? BareKing(position, Side.Black);
+        var kingDistance = 7;
+        var pieceDistance = 7;
         foreach (var piece in position.Pieces)
         {
             var sign = piece.Side == botSide ? 1 : -1;
-            var material = Value(piece);
-
-            // Small positional terms break material ties: central pieces have
-            // more plane options, and advanced pawns are closer to promotion.
-            var center = 14 - Math.Abs(piece.Position.X * 2 - 7)
-                            - Math.Abs(piece.Position.Y * 2 - 7);
-            var advancement = piece.Kind == PieceKind.Pawn
-                ? piece.Side == Side.White ? piece.Position.Y : 7 - piece.Position.Y
-                : 0;
-            var activity = piece.Kind == PieceKind.King ? center : center * 2;
-            score += sign * (material + activity + advancement * 6);
+            var king = piece.Kind == PieceKind.King;
+            var activity = Center(piece.Position) * (king ? 1 : 2);
+            var rank = piece.Side == Side.White ? piece.Position.Y : 7 - piece.Position.Y;
+            // A pawn-origin piece awakens its 3D moves on returning home.
+            if (piece.PawnOrigin) rank = 7 - rank;
+            var progress = piece.Promoted ? (king ? 40 : 80) : rank * (piece.Kind switch
+            {
+                PieceKind.Pawn => bare is null ? 12 : 36,
+                PieceKind.General => 9,
+                PieceKind.King => 1,
+                _ => 5
+            });
+            score += sign * (activity + progress);
+            if (bare is null || bare.Side == piece.Side) continue;
+            var distance = Distance(piece.Position, bare.Position);
+            if (king) kingDistance = distance;
+            else pieceDistance = Math.Min(pieceDistance, distance);
+        }
+        if (bare is not null)
+        {
+            var pressure = 5 * (14 - Center(bare.Position)) +
+                           10 * (7 - kingDistance) + 5 * (7 - pieceDistance);
+            score += bare.Side == botSide ? -pressure : pressure + RookPressure(position, botSide, bare.Position);
         }
         return score;
     }
@@ -270,14 +339,16 @@ public sealed class TerrariumBot
     private static List<BotMove> GenerateMoves(TerrariumModel position, Side side)
     {
         var moves = new List<BotMove>();
+        var seen = new HashSet<(int, Int3)>();
         foreach (var plane in Enum.GetValues<MovementPlane>())
         {
             position.SetPlane(plane);
-            foreach (var piece in position.Pieces.Where(piece => piece.Side == side).ToList())
+            foreach (var piece in position.Pieces)
             {
-                if (piece.Kind == PieceKind.General && plane != MovementPlane.XY) continue;
-                moves.AddRange(position.LegalMoves(piece)
-                    .Select(target => new BotMove(piece.Id, plane, target)));
+                if (piece.Side != side || piece.Kind == PieceKind.General && plane != MovementPlane.XY) continue;
+                // Shared axes and awakened rays produce the same move in several planes.
+                foreach (var target in position.LegalMoves(piece))
+                    if (seen.Add((piece.Id, target))) moves.Add(new BotMove(piece.Id, plane, target));
                 if (TerrariumModel.CanSplit(piece))
                     moves.AddRange(position.LegalMoves(piece, split: true)
                         .Where(target => !TerrariumModel.SplitsToPromote(piece, target))
@@ -287,18 +358,17 @@ public sealed class TerrariumBot
         return moves;
     }
 
-    private static TerrariumModel? ApplyMove(TerrariumModel position, BotMove move)
+    private static TerrariumModel ApplyMove(TerrariumModel position, BotMove move)
     {
         var result = position.CloneForSimulation();
         result.SetPlane(move.Plane);
-        if (!result.Select(move.PieceId) || !result.TryMove(move.Target, move.Split)) return null;
+        var piece = result.Pieces.First(candidate => candidate.Id == move.PieceId);
+        result.ApplyGeneratedMove(piece, move.Target, move.Split);
         if (result.PendingPromotionPieceId is not null) result.Promote(PieceKind.Queen);
         return result;
     }
 
     private static Side Other(Side side) => side == Side.White ? Side.Black : Side.White;
 
-    private readonly record struct MoveAnalysis(BotMove Move, int Score, bool AllowsMateInOne);
-    private readonly record struct ReplyAnalysis(int Score, bool CanMateInOne);
     private readonly record struct ClueConstraint(HashSet<Int3> Cells, int Remaining);
 }

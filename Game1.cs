@@ -121,9 +121,10 @@ public sealed class Game1 : Game
     };
     private static readonly string[] ModeLabels = ["PVP", "PV BOT", "BOT V BOT"];
 
-    private bool IsBotTurn => _matchMode == MatchMode.BotVsBot ||
-                              _matchMode == MatchMode.PlayerVsBot && _model.Turn == Side.Black;
-    private bool IsHumanTurn => !IsBotTurn;
+    private bool BotControlsSide => _matchMode == MatchMode.BotVsBot ||
+                                    _matchMode == MatchMode.PlayerVsBot && _model.Turn == Side.Black;
+    private bool IsBotTurn => BotControlsSide && !_model.IsGameOver;
+    private bool IsHumanTurn => !BotControlsSide && !_model.IsGameOver;
     private bool IsViewingHistory => _historyPosition is not null;
 
     public Game1()
@@ -441,8 +442,7 @@ public sealed class Game1 : Game
 
         // From the player's turn, undo both the bot reply and the player's
         // preceding move. During the bot's delay, a single undo is sufficient.
-        if (_matchMode == MatchMode.PlayerVsBot && _model.Turn == Side.Black &&
-            _model.Winner is null) _model.Undo();
+        if (_matchMode == MatchMode.PlayerVsBot && IsBotTurn) _model.Undo();
         _positionVersion++;
         _botDelayRemaining = BotMoveDelay;
         _botMoveUnavailable = false;
@@ -491,8 +491,7 @@ public sealed class Game1 : Game
 
             // Reset/undo may have replaced the position while the background
             // search was running. Never apply a result to a different state.
-            if (_botSearchVersion != _positionVersion || !IsBotTurn ||
-                _model.Winner is not null)
+            if (_botSearchVersion != _positionVersion || !IsBotTurn)
             {
                 _botDelayRemaining = BotMoveDelay;
                 return;
@@ -509,7 +508,7 @@ public sealed class Game1 : Game
             return;
         }
 
-        if (_model.Winner is not null || !IsBotTurn)
+        if (!IsBotTurn)
         {
             _botDelayRemaining = BotMoveDelay;
             _botMoveUnavailable = false;
@@ -521,7 +520,7 @@ public sealed class Game1 : Game
         if (_botDelayRemaining > 0) return;
         _bot.ScoutAndMark(_model);
         _positionVersion++;
-        var searchPosition = _model.CloneForSimulation();
+        var searchPosition = _model.CloneForBotSearch();
         _botSearchVersion = _positionVersion;
         _botSearch = Task.Run(() => _bot.ChooseMove(searchPosition));
     }
@@ -911,11 +910,22 @@ public sealed class Game1 : Game
         DrawSmallButton(ControlsButton, _showControls ? "X" : "...");
 
         var shownPosition = _historyPosition ?? _model;
-        var sideColor = shownPosition.Turn == Side.White ? new Color(238, 224, 191) : new Color(239, 98, 118);
+        var drawReason = shownPosition.DrawReason;
+        var sideColor = drawReason is not null || shownPosition.Turn == Side.White ? new Color(238, 224, 191) : new Color(239, 98, 118);
         var headline = shownPosition.Winner is { } winner
             ? $"{winner.ToString().ToUpper()} WINS"
+            : drawReason is not null ? "DRAW"
             : $"{shownPosition.Turn.ToString().ToUpper()} {(!IsViewingHistory && IsBotTurn ? "BOT THINKING" : "TO MOVE")}";
         DrawText(headline, new Vector2(1090, 110), sideColor, .78f);
+        if (drawReason is not null)
+            DrawText(drawReason, new Vector2(1090, 135), new Color(179, 197, 194), .55f);
+        else if (shownPosition.KingTurnsRemaining is { } turnsRemaining)
+        {
+            var goal = shownPosition.Pieces.Any(piece => piece.Kind == PieceKind.King && piece.Promoted)
+                ? "to mate" : "to promote";
+            DrawText($"50 moves per side {goal} · {turnsRemaining} turns left", new Vector2(1090, 135),
+                new Color(132, 165, 165), .42f);
+        }
         DrawSmallButton(MinesButton, $"MINESWEEPER: {(_model.MinesweeperEnabled ? "ON" : "OFF")}");
         if (IsViewingHistory)
         {
@@ -1005,6 +1015,10 @@ public sealed class Game1 : Game
         _spriteBatch.Draw(_pixel, panel, new Color(16, 25, 39)); Border(panel, new Color(72, 224, 207), 2);
         DrawText("THE TERRARIUM IN TRUE 3D", new Vector2(350, 171), new Color(82, 241, 216), 1.05f);
         DrawText("0–1 cell drop: safe · 2+ cells: impact · 4+ cells onto terrain: fatal", new Vector2(350, 213), new Color(175, 192, 188), .56f);
+        DrawText("Capture or crush the enemy king to win. Kings promote on the enemy back rank.",
+            new Vector2(350, 232), new Color(175, 192, 188), .49f);
+        DrawText("50 moves each to promote; then 50 moves each to mate. Both promoted kings draw.",
+            new Vector2(350, 248), new Color(175, 192, 188), .49f);
         DrawHelpStep(1, 350, 267, "SELECT AND FILTER", "Click a piece to see all its moves. Hold 1/2/3 for planes or 4 for true 3D.");
         DrawHelpStep(2, 350, 340, "MOVE THE CAMERA", "Drag X/Y to orbit, use Up / Down to shift Z, and scroll outside layer focus to zoom.");
         DrawHelpStep(3, 350, 413, "ISOLATE DEPTH", "Middle-click, then scroll through adjacent two-layer windows. Other layers are hidden.");

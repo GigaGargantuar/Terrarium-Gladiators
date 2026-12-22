@@ -70,11 +70,24 @@ one move at a time, or hold either key to step faster. Continue playing from the
 latest position or return to it with **Esc**.
 In the desktop app, choose same-device PvP, Player vs Bot (White player), or Bot
 vs Bot from the mode selector. The browser edition also offers P2P Multiplayer,
-described above. The bot searches one reply deep, evaluates material and piece
-activity, takes mate in one, and avoids allowing an opponent mate in one
-whenever a safe move exists. It always analyzes direct capture replies and
-strongly penalizes lines that lose more of its own material than they take, so
-it rescues threatened pieces and declines unfavorable trades.
+described above. The bot takes immediate wins, checks every reply for threats to
+its king, and weighs captures against the material it could lose. It advances
+pawns and Generals, seeks true-3D upgrades, and brings pawn-origin pieces home
+to awaken their extra moves.
+
+Against a bare king, the bot looks for a move that leaves no surviving reply.
+It counts distinct escapes after gravity settles, brings its king closer and
+uses a rook to cut off ranks and files. With just a king and a queen, rook or
+bishop against a king on a level surface, it can also work backward from
+winning captures to find forced sequences. The search allows vertical hops
+that land back in place and treats a drop into a hole as a possible escape.
+When it cannot prove a win, the bot keeps playing and tries to avoid repeating
+its recent positions.
+When only two unpromoted Kings remain, each side has 50 moves to promote.
+If neither has promoted by the 100th turn, the game is drawn. A promoted King
+can checkmate an unpromoted King. When just one King promotes, a fresh 100-turn
+clock starts for checkmate. Two promoted Kings draw immediately.
+
 With Minesweeper enabled, the bot receives no hidden mine array. Before moving
 it freely scans every available one-cell Rook, Bishop, or Trishop pattern. Each
 scan returns only the total number of mines in that pattern; overlapping totals
@@ -227,8 +240,15 @@ appear as small yellow cubes. Hover over a legal capture to tint the target piec
 - When a flat solid 3×3 shelf has no solid cells anywhere in the 3×3 layer
   immediately beneath it, its center cell falls. Falling terrain squashes the
   first piece in its path, including a King.
-- Capturing or squashing a King wins. Outside castling's attacked-cell
-  restriction, check and checkmate constraints are not enforced in this prototype.
+- Capturing, squashing, or checkmating a King wins. A forced win can play out
+  to the King's removal. Kings may cross attacked cells; an attacked King with
+  no safe effective move is checkmated.
+- Two unpromoted Kings get 50 moves each to promote. If neither promotes by
+  the 100th turn, the game is drawn. When one King promotes, a fresh 100-turn
+  clock starts for checkmate. Stalemate is a draw. A promoted King can
+  checkmate an unpromoted King, while two promoted Kings draw immediately.
+- A single Bishop can squash a King from above, and even a lone Knight can
+  help trap one next to a pit.
 
 The world renderer uses true 3D geometry rather than screen-space isometric
 tiles. Its perspective camera begins side-aligned at 45 degrees, supports

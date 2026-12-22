@@ -1,4 +1,4 @@
-import { TerrariumModel, BOARD_VOLUME, chooseBotMove } from "./engine.js?v=move-hover";
+import { TerrariumModel, BOARD_VOLUME, chooseBotMove } from "./engine.js?v=king-mate-clock";
 
 self.addEventListener("message", event => {
   const { version, state } = event.data;
@@ -19,9 +19,11 @@ self.addEventListener("message", event => {
   model.disturbedTerrain = new Set(state.disturbedTerrain ?? []);
   model.minesweeperEnabled = !!state.minesweeperEnabled;
   model.pieces = state.pieces;
+  model.recentPositions = state.recentPositions ?? [];
   model.turn = state.turn;
   model.plane = state.plane;
   model.winner = state.winner;
+  model.kingTurnsRemaining = state.kingTurnsRemaining;
   model.message = state.message;
   model.selectedId = state.selectedId;
   model.enPassantPawnId = state.enPassantPawnId;

@@ -1,4 +1,4 @@
-import { Side, Kind, Plane, Outcome, GeneralComponent, BOARD_HEIGHT, BOARD_WIDTH, solidIndex } from "./engine.js?v=move-hover";
+import { Side, Kind, Plane, Outcome, GeneralComponent, BOARD_HEIGHT, BOARD_WIDTH, solidIndex } from "./engine.js?v=king-mate-clock";
 
 const TAU = Math.PI * 2;
 const vec = (x=0,y=0,z=0)=>({x,y,z});

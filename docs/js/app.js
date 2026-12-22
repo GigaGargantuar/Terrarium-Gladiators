@@ -1,10 +1,10 @@
-import { TerrariumModel, Side, Kind, Plane, TRUE_3D, GeneralComponent, BOARD_HEIGHT, canSplitGeneral, prepareBotTurn } from "./engine.js?v=move-hover";
-import { WorldRenderer } from "./webgl-renderer.js?v=piece-models-1";
+import { TerrariumModel, Side, Kind, Plane, TRUE_3D, GeneralComponent, BOARD_HEIGHT, canSplitGeneral, prepareBotTurn } from "./engine.js?v=king-mate-clock";
+import { WorldRenderer } from "./webgl-renderer.js?v=endgame";
 import { PeerSession } from "./p2p.js";
 
 const model=new TerrariumModel(),canvas=document.querySelector("#board"),renderer=new WorldRenderer(canvas);
 await renderer.loadPieceModels();
-const ui={turn:document.querySelector("#turn-label"),message:document.querySelector("#message"),selected:document.querySelector("#selected-piece"),mode:document.querySelector("#mode-select"),role:document.querySelector("#role-note"),mine:document.querySelector("#minesweeper-toggle"),botMarksRow:document.querySelector("#bot-marks-toggle-row"),botMarks:document.querySelector("#bot-marks-toggle"),scout:document.querySelector("#scout-controls"),scoutPattern:document.querySelector("#scout-pattern"),scoutButton:document.querySelector("#scout-button"),layer:document.querySelector("#layer-toggle"),depth:document.querySelector("#depth-slider"),depthOut:document.querySelector("#depth-output"),camera:document.querySelector("#camera-readout"),help:document.querySelector("#help-dialog"),promotion:document.querySelector("#promotion-dialog"),thinking:document.querySelector("#thinking"),deselect:document.querySelector(".deselect-note"),networkTools:document.querySelector("#network-tools"),networkSummary:document.querySelector("#network-summary"),networkLeave:document.querySelector("#network-leave-button"),multiplayer:document.querySelector("#multiplayer-dialog"),multiplayerStatus:document.querySelector("#multiplayer-status"),multiplayerClose:document.querySelector("#multiplayer-close"),peerStart:document.querySelector("#peer-start"),hostStage:document.querySelector("#host-connection"),joinStage:document.querySelector("#join-connection"),hostButton:document.querySelector("#host-game-button"),joinButton:document.querySelector("#join-game-button"),inviteCode:document.querySelector("#peer-invite-code"),responseInput:document.querySelector("#peer-response-input"),hostInput:document.querySelector("#peer-host-input"),responseCode:document.querySelector("#peer-response-code"),copyInvite:document.querySelector("#copy-invite-button"),copyResponse:document.querySelector("#copy-response-button"),acceptResponse:document.querySelector("#accept-response-button"),createResponse:document.querySelector("#create-response-button"),multiplayerReturn:document.querySelector("#multiplayer-return-button"),undo:document.querySelector("#undo-button"),restart:document.querySelector("#restart-button")};
+const ui={turn:document.querySelector("#turn-label"),kingCountdown:document.querySelector("#king-countdown"),message:document.querySelector("#message"),selected:document.querySelector("#selected-piece"),mode:document.querySelector("#mode-select"),role:document.querySelector("#role-note"),mine:document.querySelector("#minesweeper-toggle"),botMarksRow:document.querySelector("#bot-marks-toggle-row"),botMarks:document.querySelector("#bot-marks-toggle"),scout:document.querySelector("#scout-controls"),scoutPattern:document.querySelector("#scout-pattern"),scoutButton:document.querySelector("#scout-button"),layer:document.querySelector("#layer-toggle"),depth:document.querySelector("#depth-slider"),depthOut:document.querySelector("#depth-output"),camera:document.querySelector("#camera-readout"),help:document.querySelector("#help-dialog"),promotion:document.querySelector("#promotion-dialog"),thinking:document.querySelector("#thinking"),deselect:document.querySelector(".deselect-note"),networkTools:document.querySelector("#network-tools"),networkSummary:document.querySelector("#network-summary"),networkLeave:document.querySelector("#network-leave-button"),multiplayer:document.querySelector("#multiplayer-dialog"),multiplayerStatus:document.querySelector("#multiplayer-status"),multiplayerClose:document.querySelector("#multiplayer-close"),peerStart:document.querySelector("#peer-start"),hostStage:document.querySelector("#host-connection"),joinStage:document.querySelector("#join-connection"),hostButton:document.querySelector("#host-game-button"),joinButton:document.querySelector("#join-game-button"),inviteCode:document.querySelector("#peer-invite-code"),responseInput:document.querySelector("#peer-response-input"),hostInput:document.querySelector("#peer-host-input"),responseCode:document.querySelector("#peer-response-code"),copyInvite:document.querySelector("#copy-invite-button"),copyResponse:document.querySelector("#copy-response-button"),acceptResponse:document.querySelector("#accept-response-button"),createResponse:document.querySelector("#create-response-button"),multiplayerReturn:document.querySelector("#multiplayer-return-button"),undo:document.querySelector("#undo-button"),restart:document.querySelector("#restart-button")};
 const controlsButton = document.querySelector("#controls-button");
 const controlsPopover = document.querySelector("#controls-popover");
 const controlsClose = document.querySelector("#controls-close");
@@ -19,7 +19,7 @@ let botWorker=null,botTimer=null,positionVersion=0,dirty=true,lastTime=performan
 let hoverPoint = null, hoverChanged = false, displayedHover = null, displayedMoves = [];
 let deferredBotResult = null;
 const MatchMode=Object.freeze({PVP:"pvp",PVBOT:"pvbot",BOTVBOT:"botvbot",P2P:"p2p"});
-const P2P_PROTOCOL = 5;
+const P2P_PROTOCOL = 7;
 const maxFocusLayer = BOARD_HEIGHT - 2;
 const maxCameraHeightOffset = BOARD_HEIGHT - 9;
 ui.depth.max = String(maxFocusLayer);
@@ -34,9 +34,12 @@ const peerSession=new PeerSession(handlePeerMessage,handlePeerState);
 const clonePieces=pieces=>pieces.map(p=>({...p,position:{...p.position}}));
 const same=(a,b)=>a&&b&&a.x===b.x&&a.y===b.y&&a.z===b.z;
 const lerp=(a,b,t)=>a+(b-a)*t;
-const isBotTurn=()=>matchMode===MatchMode.BOTVBOT||(matchMode===MatchMode.PVBOT&&model.turn===Side.BLACK);
+const botControlsSide = () => matchMode === MatchMode.BOTVBOT ||
+  matchMode === MatchMode.PVBOT && model.turn === Side.BLACK;
+const isBotTurn = () => botControlsSide() && !model.isGameOver;
 const viewingHistory = () => historyCursor !== null;
-const isHumanTurn=()=>!viewingHistory()&&(matchMode===MatchMode.P2P?p2pConnected&&p2pPeerReady&&model.turn===p2pLocalSide:!isBotTurn());
+const isHumanTurn = () => !viewingHistory() && !model.isGameOver && (matchMode === MatchMode.P2P
+  ? p2pConnected && p2pPeerReady && model.turn === p2pLocalSide : !botControlsSide());
 const sideName=side=>side.toUpperCase();
 const layerLabel=()=>`Z${String(renderer.focusLayer).padStart(2,"0")}–${String(renderer.focusLayer+1).padStart(2,"0")}`;
 const splitAvailable = () => canSplitGeneral(model.selected);
@@ -79,7 +82,7 @@ function setControlsOpen(isOpen, focus = true) {
 
 function startBotWorker(){
   deferredBotResult = null;
-  botWorker?.terminate();botWorker=new Worker(new URL("./bot-worker.js?v=move-hover",import.meta.url),{type:"module"});
+  botWorker?.terminate();botWorker=new Worker(new URL("./bot-worker.js?v=king-mate-clock",import.meta.url),{type:"module"});
   botWorker.addEventListener("message",event=>applyBotResult(event.data));
   botWorker.addEventListener("error",()=>{if(isBotTurn()){model.message=`${sideName(model.turn)} bot search failed. Undo or restart to continue.`;ui.thinking.hidden=true;syncUI()}});
 }
@@ -96,7 +99,7 @@ function applyBotResult(result) {
   model.setPlane(move.plane);
   if(model.select(move.pieceId) && playMove(move.target, !!move.split)){
     if(model.pendingPromotionPieceId!=null)model.promote(Kind.QUEEN);
-    pendingBot=isBotTurn()&&!model.winner;
+    pendingBot=isBotTurn();
   }
   ui.thinking.hidden=true;syncUI();
 }
@@ -176,7 +179,7 @@ function resumeLivePlay(){
   drainPeerMessages();
   if(transitionActive())return;
   if(deferredBotResult){const result=deferredBotResult;deferredBotResult=null;applyBotResult(result);}
-  if(!transitionActive()&&pendingBot&&isBotTurn()&&!model.winner&&model.pendingPromotionPieceId==null){pendingBot=false;queueBot()}
+  if(!transitionActive()&&pendingBot&&isBotTurn()&&model.pendingPromotionPieceId==null){pendingBot=false;queueBot()}
 }
 function updateTransition(dt){if(!transitionActive())return;transitionElapsed+=dt;for(const change of terrainBreaks)if(!change.applied&&transitionElapsed>=change.at){change.applied=true;const index=model.solidIndex(change.cell.x,change.cell.y,change.cell.z);preImpactSolids[index]=change.solid?1:0;preImpactClues?.add(`${change.cell.x},${change.cell.y},${change.cell.z}`);if(preImpactMines&&preImpactMines[index]!==model.mines[index]){preImpactMines[index]=model.mines[index];for(let dx=-1;dx<=1;dx++)for(let dy=-1;dy<=1;dy++)for(let dz=-1;dz<=1;dz++)preImpactClues?.add(`${change.cell.x+dx},${change.cell.y+dy},${change.cell.z+dz}`)}}for(const removal of pieceRemovals)if(!removal.applied&&transitionElapsed>=removal.at){removal.applied=true;preImpactPieces=preImpactPieces?.filter(piece=>piece.id!==removal.pieceId)??null}impactTime-=dt;if(impactTime<=0)finishTransition();dirty=true}
 
@@ -188,11 +191,20 @@ function syncUI(){
   historyControls.hidden = !snapshot;
   historyPrevious.disabled = historyCursor === 0;
   historyPosition.textContent = snapshot ? `Move ${historyCursor} / ${model.history.length}` : "";
-  const botThinking=!ui.thinking.hidden,p2pWaiting=matchMode===MatchMode.P2P&&(!p2pConnected||!p2pPeerReady);ui.turn.textContent=model.winner?`${sideName(model.winner)} WINS`:p2pWaiting?"P2P NOT CONNECTED":botThinking?`${sideName(model.turn)} BOT THINKING`:`${sideName(model.turn)} TO MOVE`;ui.turn.classList.toggle("black",model.turn===Side.BLACK&&!model.winner);
-  if (snapshot) {
-    ui.turn.textContent = `${sideName(snapshot.turn)} TO MOVE`;
-    ui.turn.classList.toggle("black", snapshot.turn === Side.BLACK);
-  }
+  const p2pWaiting = matchMode === MatchMode.P2P && (!p2pConnected || !p2pPeerReady);
+  const drawReason = model.drawReason;
+  ui.turn.textContent = snapshot ? `${sideName(snapshot.turn)} TO MOVE`
+    : model.winner ? `${sideName(model.winner)} WINS`
+    : drawReason ? `DRAW · ${drawReason}`
+    : p2pWaiting ? "P2P NOT CONNECTED"
+    : !ui.thinking.hidden ? `${sideName(model.turn)} BOT THINKING` : `${sideName(model.turn)} TO MOVE`;
+  ui.turn.classList.toggle("black", snapshot ? snapshot.turn === Side.BLACK : model.turn === Side.BLACK && !model.isGameOver);
+  const kingTurnsRemaining = snapshot ? snapshot.kingTurnsRemaining ?? null : model.kingTurnsRemaining;
+  ui.kingCountdown.hidden = kingTurnsRemaining == null || (!snapshot && !!drawReason) || !!snapshot?.winner;
+  const kingCountdownGoal = (snapshot?.pieces ?? model.pieces).some(piece => piece.kind === Kind.KING && piece.promoted)
+    ? "to mate" : "to promote";
+  ui.kingCountdown.textContent = kingTurnsRemaining == null ? ""
+    : `50 moves per side ${kingCountdownGoal} · ${kingTurnsRemaining} turns left`;
   ui.message.textContent=snapshot ? "Viewing move history." : model.message;
   const piece=snapshot ? null : model.selected,promotionStatus=piece?.promoted?" ✦ TRUE 3D":piece?.pawnOrigin?" ↩ RETURN HOME":"";
   const pieceLabel=piece?.kind===Kind.GENERAL?`General ${componentId(piece.generalComponents)}${piece.promoted?" · PROMOTED":""}`:`${piece?.kind}${promotionStatus}`;
@@ -242,9 +254,9 @@ function setMatchMode(mode){
   if(matchMode===mode)return;const priorMode=matchMode;if(priorMode===MatchMode.P2P)closeP2P("P2P connection closed.");clearTimeout(botTimer);heldMoveFilters.clear();pendingBot=false;matchMode=mode;positionVersion++;startBotWorker();ui.thinking.hidden=true;
   if(mode===MatchMode.P2P){p2pPreviousMode=priorMode;p2pLocalSide=null;p2pConnected=false;p2pPeerReady=false;p2pSequence=0;pendingPeerMessages=[];p2pStatus="Choose whether to host or join.";resetPeerDialog();setControlsOpen(false,false);ui.multiplayer.showModal();syncUI();return}
   if(model.pendingPromotionPieceId!=null&&isBotTurn()){model.promote(Kind.QUEEN);if(ui.promotion.open)ui.promotion.close();positionVersion++;}
-  syncUI();if(transitionActive())pendingBot=isBotTurn()&&!model.winner;else if(isBotTurn())queueBot();
+  syncUI();if(transitionActive())pendingBot=isBotTurn();else if(isBotTurn())queueBot();
 }
-function undo(){if(viewingHistory()||matchMode===MatchMode.P2P||transitionActive()||!model.undo())return;clearTimeout(botTimer);pendingBot=false;ui.thinking.hidden=true;if(matchMode===MatchMode.PVBOT&&model.turn===Side.BLACK&&!model.winner)model.undo();positionVersion++;startBotWorker();syncUI();if(isBotTurn())queueBot()}
+function undo(){if(viewingHistory()||matchMode===MatchMode.P2P||transitionActive()||!model.undo())return;clearTimeout(botTimer);pendingBot=false;ui.thinking.hidden=true;if(matchMode===MatchMode.PVBOT&&isBotTurn())model.undo();positionVersion++;startBotWorker();syncUI();if(isBotTurn())queueBot()}
 function setP2PStatus(message,error=false){p2pStatus=message;ui.multiplayerStatus.textContent=message;ui.multiplayerStatus.classList.toggle("error",error);ui.networkSummary.textContent=message}
 function resetPeerDialog(){ui.peerStart.hidden=false;ui.hostStage.hidden=true;ui.joinStage.hidden=true;ui.multiplayerReturn.hidden=true;ui.inviteCode.value="";ui.responseInput.value="";ui.hostInput.value="";ui.responseCode.value="";ui.acceptResponse.disabled=false;ui.createResponse.disabled=false;ui.hostButton.disabled=false;ui.joinButton.disabled=false;setP2PStatus("Choose whether to host or join.")}
 function clearTransition(){preImpactSolids=null;preImpactMines=null;preImpactClues=null;preImpactPieces=null;falls=[];terrainBreaks=[];pieceRemovals=[];impactTime=0;transitionElapsed=0}
@@ -266,7 +278,7 @@ async function createP2PResponse(){
 }
 async function acceptP2PResponse(){setP2PStatus("Connecting directly to the guest.");ui.acceptResponse.disabled=true;try{await peerSession.acceptResponse(ui.responseInput.value);if(!p2pConnected)setP2PStatus("Waiting for the direct connection…")}catch(error){setP2PStatus(error.message||"Could not accept that response code.",true);ui.acceptResponse.disabled=false}}
 async function copyPeerCode(textarea,button,label){if(!textarea.value)return;try{await navigator.clipboard.writeText(textarea.value);button.textContent="COPIED"}catch{textarea.focus();textarea.select();document.execCommand("copy");button.textContent="COPIED"}setTimeout(()=>{button.textContent=label},1200)}
-function cancelP2PSetup(){if(p2pConnected)return;p2pSetupVersion++;peerSession.close();pendingPeerMessages=[];p2pLocalSide=null;p2pPeerReady=false;matchMode=p2pPreviousMode;ui.mode.value=matchMode;if(ui.multiplayer.open)ui.multiplayer.close();setP2PStatus("Choose whether to host or join.");syncUI();if(transitionActive())pendingBot=isBotTurn()&&!model.winner;else if(isBotTurn())queueBot()}
+function cancelP2PSetup(){if(p2pConnected)return;p2pSetupVersion++;peerSession.close();pendingPeerMessages=[];p2pLocalSide=null;p2pPeerReady=false;matchMode=p2pPreviousMode;ui.mode.value=matchMode;if(ui.multiplayer.open)ui.multiplayer.close();setP2PStatus("Choose whether to host or join.");syncUI();if(transitionActive())pendingBot=isBotTurn();else if(isBotTurn())queueBot()}
 function closeP2P(reason="P2P connection closed."){p2pSetupVersion++;if(peerSession.channel?.readyState==="open")peerSession.send({type:"leave"});peerSession.close();p2pConnected=false;p2pPeerReady=false;p2pLocalSide=null;p2pSequence=0;pendingPeerMessages=[];setP2PStatus(reason)}
 function sendP2PAction(action){if(!p2pConnected||!p2pPeerReady)return false;const message={...action,sequence:p2pSequence+1};if(!peerSession.send(message)){setP2PStatus("Connection lost. Leave the match or reconnect.",true);p2pConnected=false;p2pPeerReady=false;peerSession.close();syncUI();return false}p2pSequence=message.sequence;return true}
 function handlePeerState(state){
@@ -285,6 +297,7 @@ function handlePeerMessage(message){
   applyPeerMessage(message);
 }
 function applyPeerMessage(message){
+  if(model.isGameOver)return false;
   const remoteSide=p2pLocalSide===Side.WHITE?Side.BLACK:Side.WHITE;
   if(message.sequence!==p2pSequence+1){failP2P("Move order no longer matches. Leave and start a new match.");return false}
   if(message.type==="move"){
@@ -304,10 +317,28 @@ function drainPeerMessages(){if(transitionActive()||viewingHistory()||!p2pConnec
 function failP2P(message){setP2PStatus(message,true);model.message=message;p2pConnected=false;p2pPeerReady=false;pendingPeerMessages=[];peerSession.close();syncUI()}
 function closeP2PDialog(){if(p2pConnected){ui.multiplayer.close();return}cancelP2PSetup()}
 function queueBot(){
-  if(!isBotTurn()||model.winner||model.pendingPromotionPieceId!=null||transitionActive())return;
+  if(!isBotTurn()||model.pendingPromotionPieceId!=null||transitionActive())return;
   if(viewingHistory()){pendingBot=true;return}
   const version=++positionVersion;ui.thinking.hidden=false;syncUI();
-  botTimer=setTimeout(()=>{if(version!==positionVersion||!isBotTurn())return;if(viewingHistory()){pendingBot=true;return}prepareBotTurn(model);syncUI();const state=model.cloneForBotSearch();botWorker.postMessage({version,state:{solids:[...state.solids],revealedClues:[...state.revealedClues],scanObservations:state.scanObservations,botSafeMarks:[...state.botSafeMarks],botMineFlags:[...state.botMineFlags],cavernProtected:[...state.cavernProtected],disturbedTerrain:[...state.disturbedTerrain],minesweeperEnabled:state.minesweeperEnabled,pieces:state.pieces,turn:state.turn,plane:state.plane,winner:state.winner,message:state.message,selectedId:state.selectedId,enPassantPawnId:state.enPassantPawnId,enPassantTarget:state.enPassantTarget,pendingPromotionPieceId:state.pendingPromotionPieceId,nextId:state.nextId}})},460);
+  botTimer = setTimeout(() => {
+    if (version !== positionVersion || !isBotTurn()) return;
+    if (viewingHistory()) { pendingBot = true; return; }
+    prepareBotTurn(model);
+    syncUI();
+    const state = model.cloneForBotSearch();
+    botWorker.postMessage({version, state: {
+      solids: [...state.solids], revealedClues: [...state.revealedClues], scanObservations: state.scanObservations,
+      botSafeMarks: [...state.botSafeMarks], botMineFlags: [...state.botMineFlags],
+      cavernProtected: [...state.cavernProtected], disturbedTerrain: [...state.disturbedTerrain],
+      minesweeperEnabled: state.minesweeperEnabled, pieces: state.pieces, turn: state.turn, plane: state.plane,
+      winner: state.winner, message: state.message, selectedId: state.selectedId,
+      enPassantPawnId: state.enPassantPawnId, enPassantTarget: state.enPassantTarget,
+      pendingPromotionPieceId: state.pendingPromotionPieceId, nextId: state.nextId,
+      kingTurnsRemaining: model.kingTurnsRemaining,
+      // Send just the recent piece placements. Full undo snapshots include hidden mines.
+      recentPositions: model.history.slice(-12).map(snapshot => snapshot.pieces),
+    }});
+  }, 460);
 }
 function playMove(target, split) {
   const moving = model.selected;
@@ -331,7 +362,7 @@ function executeMove({target, plane}){
   if(playMove(target,action.split)){positionVersion++;pendingBot=model.pendingPromotionPieceId==null&&isBotTurn();if(matchMode===MatchMode.P2P)sendP2PAction(action)}syncUI();
 }
 function hitAt(point){
-  if(!isHumanTurn()||model.winner||model.pendingPromotionPieceId!=null||transitionActive())return;
+  if(!isHumanTurn()||model.pendingPromotionPieceId!=null||transitionActive())return;
   const moves = selectedMoves();
   const special = moves.length && renderer.pickSpecialMove(point,model,moves,splitMode());
   if (special) { executeMove(special.move); return; }

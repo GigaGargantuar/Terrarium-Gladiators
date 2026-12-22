@@ -888,6 +888,234 @@ test("bot move selection supports White for Bot vs Bot mode", () => {
   assert.ok(chooseBotMove(game, 4));
 });
 
+function playBotTurn(game) {
+  const move = chooseBotMove(game, 1);
+  assert.ok(move);
+  game.setPlane(move.plane);
+  assert.ok(game.select(move.pieceId));
+  assert.ok(game.tryMove(move.target, move.split));
+  if (game.pendingPromotionPieceId != null) assert.ok(game.promote(Kind.QUEEN));
+  return move;
+}
+
+test("two bare kings start a 100-turn promotion clock after the last capture", () => {
+  const game = tacticalPosition([
+    tacticalPiece(1, Side.WHITE, Kind.KING, 1, 1),
+    tacticalPiece(2, Side.BLACK, Kind.KING, 6, 6),
+    tacticalPiece(3, Side.WHITE, Kind.QUEEN, 5, 6),
+  ]);
+  assert.equal(game.isGameOver, false);
+  assert.deepEqual(playBotTurn(game).target, v(5, 6, 0));
+  assert.equal(game.winner, null);
+  assert.equal(game.isDraw, false);
+  assert.equal(game.kingTurnsRemaining, 100);
+  assert.equal(game.cloneForSimulation().kingTurnsRemaining, 100);
+
+  game.setPlane(Plane.XY);
+  assert.ok(game.select(1));
+  assert.ok(game.tryMove(v(2, 1, 0)));
+  assert.equal(game.kingTurnsRemaining, 99);
+  assert.ok(game.undo());
+  assert.equal(game.kingTurnsRemaining, 100);
+
+  game.kingTurnsRemaining = 1;
+  game.setPlane(Plane.XY);
+  assert.ok(game.select(1));
+  assert.ok(game.tryMove(v(2, 1, 0)));
+  assert.equal(game.drawReason, "50-move limit");
+  assert.ok(game.isDraw && game.isGameOver);
+  assert.match(game.message, /50-move limit/i);
+  assert.equal(chooseBotMove(game), null);
+  assert.equal(game.select(2), false);
+  assert.deepEqual(game.legalMoves(game.pieces[0]), []);
+  assert.ok(game.undo());
+  assert.equal(game.kingTurnsRemaining, 1);
+  assert.ok(game.undo());
+  assert.equal(game.kingTurnsRemaining, null);
+  assert.equal(game.pieces.length, 3);
+  assert.equal(game.pieceAt(v(5, 6, 0)).kind, Kind.QUEEN);
+});
+
+test("bot combines capture with pawn promotion and leaves the live board untouched during search", () => {
+  const game = tacticalPosition([
+    tacticalPiece(1, Side.WHITE, Kind.KING, 2, 4),
+    tacticalPiece(2, Side.BLACK, Kind.KING, 7, 7),
+    tacticalPiece(3, Side.BLACK, Kind.PAWN, 3, 1),
+    tacticalPiece(4, Side.WHITE, Kind.ROOK, 4, 0),
+  ]);
+  game.setPlane(Plane.YZ);
+  game.select(2);
+  const before = structuredClone(game);
+  assert.deepEqual(chooseBotMove(game, 1)?.target, v(4, 0, 0));
+  assert.deepEqual(structuredClone(game), before);
+  playBotTurn(game);
+  const queen = game.pieceAt(v(4, 0, 0));
+  assert.equal(queen.kind, Kind.QUEEN);
+  assert.ok(queen.pawnOrigin && !queen.promoted);
+  assert.equal(game.turn, Side.WHITE);
+});
+
+test("bot advances a General, awakens a knight, and brings a pawn-origin queen back home", () => {
+  for (const piece of [
+    general(3, Side.BLACK, GeneralComponent.ORTHOGONAL, 2, 1, 2),
+    tacticalPiece(3, Side.BLACK, Kind.KNIGHT, 4, 2),
+    { ...tacticalPiece(3, Side.BLACK, Kind.QUEEN, 3, 5), pawnOrigin: true },
+  ]) {
+    const game = tacticalPosition([
+      tacticalPiece(1, Side.WHITE, Kind.KING, 7, 7),
+      tacticalPiece(2, Side.BLACK, Kind.KING, 0, 2),
+      piece, tacticalPiece(4, Side.WHITE, Kind.PAWN, 0, 4),
+    ]);
+    assert.equal(playBotTurn(game).pieceId, piece.id);
+    assert.equal(piece.position.y, piece.pawnOrigin ? 7 : 0);
+    assert.ok(piece.promoted);
+  }
+});
+
+test("rook and bishop set up unavoidable kills including king hops that land back in place", () => {
+  for (const kind of [Kind.ROOK, Kind.BISHOP]) {
+    const game = tacticalPosition([
+      tacticalPiece(1, Side.WHITE, Kind.KING, 0, 0),
+      tacticalPiece(2, Side.BLACK, Kind.KING, 2, kind === Kind.ROOK ? 1 : 0),
+      tacticalPiece(3, Side.BLACK, kind, kind === Kind.ROOK ? 4 : 3, 4),
+    ]);
+    playBotTurn(game);
+    assert.equal(game.isGameOver, false);
+    assert.ok(game.select(1));
+    const replies = game.visibleMoves();
+    assert.ok(replies.some(move => move.target.z === 1 && !move.target.x && !move.target.y));
+    for (const { plane, target } of replies) {
+      const next = game.cloneForSimulation();
+      next.setPlane(plane);
+      assert.ok(next.tryMove(target));
+      playBotTurn(next);
+      assert.equal(next.winner, Side.BLACK, `${kind} allowed an escape to ${JSON.stringify(target)}`);
+    }
+  }
+});
+
+test("queen converts against a mobile central king on a surface with a crater", () => {
+  const game = new TerrariumModel();
+  game.turn = Side.BLACK;
+  game.pieces = [
+    tacticalPiece(1, Side.WHITE, Kind.KING, 4, 3, 8),
+    tacticalPiece(2, Side.BLACK, Kind.KING, 7, 7, 8),
+    tacticalPiece(3, Side.BLACK, Kind.QUEEN, 0, 6, 8),
+  ];
+  game.setSolid(1, 3, 7, false);
+  for (let ply = 0; ply < 30 && !game.isGameOver; ply++) playBotTurn(game);
+  assert.equal(game.winner, Side.BLACK);
+});
+
+test("White converts with a rook from the opposite corner and a distant passed pawn", () => {
+  for (const kind of [Kind.ROOK, Kind.PAWN]) {
+    const game = tacticalPosition([
+      tacticalPiece(1, Side.BLACK, Kind.KING, 4, 4),
+      tacticalPiece(2, Side.WHITE, Kind.KING, kind === Kind.ROOK ? 0 : 6, kind === Kind.ROOK ? 7 : 0),
+      tacticalPiece(3, Side.WHITE, kind, kind === Kind.ROOK ? 7 : 0, kind === Kind.ROOK ? 0 : 1),
+    ], Side.WHITE);
+    for (let ply = 0; ply < 50 && !game.isGameOver; ply++) playBotTurn(game);
+    assert.equal(game.winner, Side.WHITE, kind);
+  }
+});
+
+test("unpromoted kings can promote, both promotions draw immediately, and a promoted king mates", () => {
+  const promotion = tacticalPosition([
+    tacticalPiece(1, Side.WHITE, Kind.KING, 0, 6),
+    tacticalPiece(2, Side.BLACK, Kind.KING, 7, 1),
+  ], Side.WHITE);
+  promotion.select(1);
+  assert.ok(promotion.tryMove(v(0, 7, 0)));
+  assert.equal(promotion.pieceAt(v(0, 7, 0)).promoted, true);
+  assert.equal(promotion.kingTurnsRemaining, 100);
+  assert.equal(promotion.isDraw, false);
+
+  const bothPromoted = tacticalPosition([
+    { ...tacticalPiece(1, Side.WHITE, Kind.KING, 2, 0), promoted: true },
+    tacticalPiece(2, Side.BLACK, Kind.KING, 3, 1),
+  ]);
+  assert.ok(bothPromoted.select(2));
+  assert.ok(bothPromoted.tryMove(v(3, 0, 0)));
+  assert.equal(bothPromoted.pieceAt(v(3, 0, 0)).promoted, true);
+  assert.equal(bothPromoted.drawReason, "Insufficient mating material");
+  assert.equal(bothPromoted.isGameOver, true);
+  assert.equal(bothPromoted.winner, null);
+
+  const mate = new TerrariumModel();
+  mate.pieces = [
+    tacticalPiece(1, Side.WHITE, Kind.KING, 0, 0, 8),
+    tacticalPiece(2, Side.BLACK, Kind.KING, 2, 1, 8),
+  ];
+  mate.turn = Side.BLACK;
+  mate.setSolid(1, 1, 7, false);
+  assert.ok(mate.select(2));
+  assert.ok(mate.tryMove(v(2, 0, 8)));
+  assert.equal(mate.pieceAt(v(2, 0, 8)).promoted, true);
+  assert.equal(mate.turn, Side.WHITE);
+  mate.setPlane(Plane.XZ);
+  assert.ok(mate.select(1));
+  assert.ok(mate.tryMove(v(0, 0, 9)));
+  assert.equal(mate.turn, Side.BLACK);
+  assert.equal(playBotTurn(mate).pieceId, 2);
+  assert.equal(mate.winner, Side.BLACK);
+  assert.match(mate.message, /checkmated/i);
+
+  const stalemate = new TerrariumModel();
+  stalemate.pieces = [
+    tacticalPiece(1, Side.WHITE, Kind.KING, 0, 0, 8),
+    tacticalPiece(2, Side.BLACK, Kind.KING, 2, 1, 8),
+  ];
+  stalemate.turn = Side.BLACK;
+  stalemate.setSolid(1, 1, 7, false);
+  assert.ok(stalemate.select(2));
+  assert.ok(stalemate.tryMove(v(1, 1, 8)));
+  assert.equal(stalemate.drawReason, "Stalemate");
+});
+
+test("one promoted king starts a fresh 100-turn mate clock", () => {
+  const game = tacticalPosition([
+    tacticalPiece(1, Side.WHITE, Kind.KING, 0, 6),
+    tacticalPiece(2, Side.BLACK, Kind.KING, 7, 7),
+  ], Side.WHITE);
+  assert.equal(game.kingTurnsRemaining, 100);
+  game.select(1);
+  assert.ok(game.tryMove(v(0, 7, 0)));
+  assert.equal(game.pieceAt(v(0, 7, 0)).promoted, true);
+  assert.equal(game.kingTurnsRemaining, 100, "promotion starts a fresh mate clock");
+
+  game.select(2);
+  assert.ok(game.tryMove(v(6, 7, 0)));
+  assert.equal(game.kingTurnsRemaining, 99);
+  assert.ok(game.undo());
+  assert.equal(game.kingTurnsRemaining, 100);
+
+  game.kingTurnsRemaining = 1;
+  game.select(2);
+  assert.ok(game.tryMove(v(6, 7, 0)));
+  assert.equal(game.drawReason, "50-move limit");
+  assert.ok(game.isGameOver);
+  assert.ok(game.undo());
+  assert.equal(game.kingTurnsRemaining, 1);
+});
+
+test("a knight can trap a bare king next to a deep pit", () => {
+  const game = new TerrariumModel();
+  game.pieces = [
+    tacticalPiece(1, Side.WHITE, Kind.KING, 0, 0, 8),
+    tacticalPiece(2, Side.BLACK, Kind.KING, 2, 0, 8),
+    tacticalPiece(3, Side.BLACK, Kind.KNIGHT, 1, 2, 8),
+  ];
+  for (let z = 2; z < 8; z++) game.setSolid(0, 1, z, false);
+  assert.ok(game.select(1));
+  for (const { plane, target } of game.visibleMoves()) {
+    const next = game.cloneForSimulation();
+    next.setPlane(plane);
+    assert.ok(next.tryMove(target));
+    if (!next.isGameOver) playBotTurn(next);
+    assert.equal(next.winner, Side.BLACK);
+  }
+});
+
 test("bot search receives confirmed mines but never the hidden minefield", () => {
   const game = new TerrariumModel(false);
   game.solids = new Uint8Array(BOARD_VOLUME);

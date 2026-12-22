@@ -52,6 +52,8 @@ dialog{padding:0;border:2px solid #48dfcf;background:#101927ee;color:var(--ivory
 #controls-button:hover, #controls-button[aria-expanded=true], #controls-close:hover { border-color: var(--teal); color: var(--teal) }
 #turn-label { margin: 1.85em 0 1.35em; font-size: 1.38em; font-weight: 700; letter-spacing: .065em }
 #turn-label.black { color: var(--red) }
+.king-countdown { margin: -1.1em 0 1.4em; color: #86a5a5; font: 500 .76em/1.35 Consolas, monospace; letter-spacing: .035em }
+.king-countdown[hidden] { display: none }
 .quick-controls .addon-toggle { margin: 0 0 1.25em }
 .quick-actions, .bottom-actions { display: grid; grid-template-columns: 1fr 1fr; gap: .7em }
 .quick-actions button, .bottom-actions button {

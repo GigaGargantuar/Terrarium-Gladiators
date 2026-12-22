@@ -8,7 +8,7 @@
   <title>Terrarium Gladiators</title>
   <link rel="icon" href="assets/icon.svg" type="image/svg+xml">
   <link rel="manifest" href="manifest.webmanifest">
-  <link rel="stylesheet" href="styles.css?v=move-history">
+  <link rel="stylesheet" href="styles.css?v=king-mate-clock">
 </head>
 <body>
   <a class="skip-link" href="#board">Skip to the arena</a>
@@ -23,7 +23,8 @@
         <h1><b>TERRARIUM</b><strong>GLADIATORS</strong></h1>
         <button type="button" id="controls-button" aria-label="Game controls" aria-controls="controls-popover" aria-expanded="false" aria-keyshortcuts="H" title="Game controls (H)"><span aria-hidden="true">⋯</span></button>
       </header>
-      <p id="turn-label" role="status">WHITE TO MOVE</p>
+          <p id="turn-label" role="status">WHITE TO MOVE</p>
+          <p id="king-countdown" class="king-countdown" hidden></p>
       <div class="quick-controls">
         <label class="addon-toggle"><input id="minesweeper-toggle" type="checkbox"> MINESWEEPER ADDON</label>
         <div class="quick-actions">
@@ -121,7 +122,7 @@
         <section><b>02</b><h3>Move the camera</h3><p>Drag through the full orbit, use Up / Down to shift the target, and scroll outside layer focus to zoom.</p></section>
         <section><b>03</b><h3>Isolate depth</h3><p>Middle-click, then scroll through two-layer windows from Z0–Z1 through Z22–Z23.</p></section>
         <section><b>04</b><h3>Climb or excavate</h3><p>Pawns hop vertically anywhere; YZ climbs and upward digging still use walls.</p></section>
-        <section><b>05</b><h3>Use gravity</h3><p>Falling pieces accelerate, bounce, crush, or fade on fatal impact.</p></section>
+        <section><b>05</b><h3>Win or draw</h3><p>Capture, crush, or checkmate the enemy king to win. Kings promote on the enemy back rank. Two unpromoted kings each get 50 moves to promote. If neither promotes by turn 100, the game is drawn. If one promotes, a fresh 100-turn clock starts to mate. Two promoted kings draw immediately. A trapped king is checkmated if attacked, or stalemated if safe.</p></section>
         <section><b>06</b><h3>Optional minefield</h3><p>Each scan returns only a mine total for its range-one pattern. Combine overlapping totals to deduce cells; the bot follows the same information rule.</p></section>
         <section><b>07</b><h3>Command Generals</h3><p>Corner markers show space diagonals, edge markers show plane diagonals, and face markers show orthogonal steps. Compatible Generals merge. Hold Shift or use Split General to send one component.</p></section>
         <section><b>08</b><h3>Defend from above</h3><p>Floating Generals give way under impact and absorb three cells of fall each. If an enemy lands directly above your orthogonal General, you can capture it on your next turn.</p></section>
@@ -181,6 +182,6 @@
     </div>
   </dialog>
 
-  <script type="module" src="js/app.js?v=piece-models-1"></script>
+  <script type="module" src="js/app.js?v=king-mate-clock"></script>
 </body>
 </html>
