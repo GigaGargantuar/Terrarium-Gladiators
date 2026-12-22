@@ -66,6 +66,7 @@ public sealed class Game1 : Game
     private bool _leftPressArmed;
     private bool _worldPress;
     private bool _cameraDragging;
+    private bool _mousePanning;
     private Point _dragStart;
     private Point _dragLast;
     private bool[,,]? _preImpactTerrain;
@@ -237,10 +238,14 @@ public sealed class Game1 : Game
         UpdateMovementFilters(keyboard);
         if (!promotionReady && Pressed(keyboard, Keys.Q)) _world.Yaw -= MathHelper.PiOver2;
         if (Pressed(keyboard, Keys.E)) _world.Yaw += MathHelper.PiOver2;
-        if (keyboard.IsKeyDown(Keys.Up))
-            _world.HeightOffset = MathHelper.Clamp(_world.HeightOffset + elapsed * 4f, -7f, MaximumCameraHeightOffset);
-        if (keyboard.IsKeyDown(Keys.Down))
-            _world.HeightOffset = MathHelper.Clamp(_world.HeightOffset - elapsed * 4f, -7f, MaximumCameraHeightOffset);
+        var forward = new Vector3(MathF.Sin(_world.Yaw), -MathF.Cos(_world.Yaw), 0);
+        var right = new Vector3(MathF.Cos(_world.Yaw), MathF.Sin(_world.Yaw), 0);
+        var travel = forward * ((keyboard.IsKeyDown(Keys.W) ? 1 : 0) - (keyboard.IsKeyDown(Keys.S) ? 1 : 0)) +
+                     right * ((keyboard.IsKeyDown(Keys.D) ? 1 : 0) - (keyboard.IsKeyDown(Keys.A) ? 1 : 0));
+        if (travel.LengthSquared() > 1f) travel.Normalize();
+        var vertical = (keyboard.IsKeyDown(Keys.Space) ? 1f : 0f) -
+                       (keyboard.IsKeyDown(Keys.LeftShift) || keyboard.IsKeyDown(Keys.RightShift) ? 1f : 0f);
+        _world.CameraTargetOffset += (travel + Vector3.UnitZ * vertical) * elapsed * 7f;
         if (canInteractWithBoard && Pressed(keyboard, Keys.Tab))
             SelectNextPiece(keyboard.IsKeyDown(Keys.LeftShift) || keyboard.IsKeyDown(Keys.RightShift));
 
@@ -256,6 +261,19 @@ public sealed class Game1 : Game
         _world.FocusLayer = _selectedDepth;
 
         var mousePoint = ToVirtualPoint(mouse.Position);
+        if (mouse.RightButton == ButtonState.Pressed && _oldMouse.RightButton == ButtonState.Released)
+        {
+            _mousePanning = !_mousePanning;
+            _dragLast = mousePoint;
+        }
+        if (_mousePanning && mousePoint.X >= 0 && _oldMouse != default &&
+            mouse.LeftButton == ButtonState.Released)
+        {
+            var delta = mousePoint - _dragLast;
+            _world.Yaw -= delta.X * .009f;
+            _world.ElevationDegrees = MathHelper.Clamp(_world.ElevationDegrees + delta.Y * .18f, -90f, 90f);
+        }
+        if (_mousePanning) _dragLast = mousePoint;
         if (mouse.LeftButton == ButtonState.Pressed && _oldMouse.LeftButton == ButtonState.Released)
         {
             _leftPressArmed = true;
@@ -279,13 +297,10 @@ public sealed class Game1 : Game
         if (mouse.LeftButton == ButtonState.Released && _oldMouse.LeftButton == ButtonState.Pressed)
         {
             if (_leftPressArmed && !_cameraDragging)
-                HandleClick(mousePoint, IsSplitting(keyboard));
+                HandleClick(new Point(525, 450), IsSplitting(keyboard));
             _leftPressArmed = false;
             _cameraDragging = false;
         }
-        if (mouse.RightButton == ButtonState.Pressed && _oldMouse.RightButton == ButtonState.Released)
-            HandleRightClick(ToVirtualPoint(mouse.Position));
-
         UpdateBot(elapsed);
 
         _oldKeyboard = keyboard;
@@ -817,10 +832,7 @@ public sealed class Game1 : Game
         var filter = ActiveMovementFilter();
         var legalMoves = !IsViewingHistory && !_showHelp && _preImpactTerrain is null && IsHumanTurn
             ? _model.MoveOptions(filter, split) : Array.Empty<MoveOption>();
-        var mouse = Mouse.GetState().Position;
-        var mousePoint = ToVirtualPoint(mouse);
-        Vector2? hoverPoint = IsActive && !_cameraDragging && mousePoint.X is >= 0 and < 1050 && mousePoint.Y is >= 0 and < WindowHeight
-            ? mousePoint.ToVector2() : null;
+        Vector2? hoverPoint = IsActive && !_cameraDragging ? new Vector2(525, 450) : null;
         _world.Draw(_historyPosition ?? _model, _preImpactTerrain, _preImpactMines, _preImpactClues,
             RenderPieces(), legalMoves, _showBotMarks, hoverPoint, split);
         DrawInterface(split, filter);
@@ -833,9 +845,23 @@ public sealed class Game1 : Game
         _spriteBatch.Draw(_sceneTarget, destination, Color.White);
         _spriteBatch.End();
         _spriteBatch.Begin(samplerState: SamplerState.PointClamp);
-        DrawSoftwareCursor(mouse);
+        DrawCrosshair(destination);
         _spriteBatch.End();
         base.Draw(gameTime);
+    }
+
+    private void DrawCrosshair(Rectangle destination)
+    {
+        var cx = destination.X + destination.Width / 2;
+        var cy = destination.Y + destination.Height / 2;
+        var scale = destination.Width / (float)WindowWidth;
+        var gap = Math.Max(3, (int)(5 * scale));
+        var length = Math.Max(7, (int)(10 * scale));
+        var color = new Color(238, 226, 200);
+        _spriteBatch.Draw(_pixel, new Rectangle(cx - length, cy, length - gap, Math.Max(1, (int)scale)), color);
+        _spriteBatch.Draw(_pixel, new Rectangle(cx + gap, cy, length - gap, Math.Max(1, (int)scale)), color);
+        _spriteBatch.Draw(_pixel, new Rectangle(cx, cy - length, Math.Max(1, (int)scale), length - gap), color);
+        _spriteBatch.Draw(_pixel, new Rectangle(cx, cy + gap, Math.Max(1, (int)scale), length - gap), color);
     }
 
     private Texture2D CreateCursorTexture()
@@ -982,8 +1008,8 @@ public sealed class Game1 : Game
 
         DrawText($"CAMERA  {_world.ElevationDegrees:00}°   ·   ZOOM {_world.Zoom * 100:000}%", new Vector2(1090, 689), muted, .43f);
         DrawSmallButton(DepthFocusButton, _depthFocus ? $"LAYER FOCUS: Z{_selectedDepth:00}–{_selectedDepth + 1:00}" : "LAYER FOCUS: OFF");
-        DrawText(_depthFocus ? "Wheel to select depth" : "Drag to orbit · Wheel to zoom", new Vector2(1090, 756), muted, .43f);
-        DrawText(_model.MinesweeperEnabled ? "Empty cell: LMB safe · RMB flag" : "Right-click to deselect", new Vector2(1090, 779), muted, .43f);
+        DrawText(_depthFocus ? "Wheel to select depth" : "WASD move · Space/Shift fly", new Vector2(1090, 756), muted, .43f);
+        DrawText(_mousePanning ? "RMB: mouse pan ON · Wheel zoom" : "RMB: mouse pan OFF · Wheel zoom", new Vector2(1090, 779), muted, .43f);
         DrawSmallButton(UndoButton, "U  UNDO", !IsViewingHistory && _model.MoveCount > 0);
         DrawSmallButton(RulesButton, "RULES");
     }
@@ -1020,7 +1046,7 @@ public sealed class Game1 : Game
         DrawText("50 moves each to promote; then 50 moves each to mate. Both promoted kings draw.",
             new Vector2(350, 248), new Color(175, 192, 188), .49f);
         DrawHelpStep(1, 350, 267, "SELECT AND FILTER", "Click a piece to see all its moves. Hold 1/2/3 for planes or 4 for true 3D.");
-        DrawHelpStep(2, 350, 340, "MOVE THE CAMERA", "Drag X/Y to orbit, use Up / Down to shift Z, and scroll outside layer focus to zoom.");
+        DrawHelpStep(2, 350, 340, "MOVE THE CAMERA", "WASD moves across the board. Space and Shift fly. Right-click toggles mouse panning; aim with the crosshair.");
         DrawHelpStep(3, 350, 413, "ISOLATE DEPTH", "Middle-click, then scroll through adjacent two-layer windows. Other layers are hidden.");
         DrawHelpStep(4, 350, 486, "CLIMB OR EXCAVATE", "Pawns hop vertically anywhere; YZ climbs and upward digging still use walls.");
         DrawText("Generals excavate in any direction their mask allows.", new Vector2(417, 533), new Color(143, 165, 166), .49f);

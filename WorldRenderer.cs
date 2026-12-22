@@ -35,6 +35,7 @@ public sealed class WorldRenderer : IDisposable
 
     public float Yaw { get; set; }
     public float HeightOffset { get; set; }
+    public Vector3 CameraTargetOffset { get; set; }
     public float ElevationDegrees { get; set; } = 45f;
     public float Zoom { get; set; } = 1f;
     public float CameraZ => _cameraPosition.Z;
@@ -281,7 +282,7 @@ public sealed class WorldRenderer : IDisposable
     private void UpdateCamera()
     {
         _worldViewport = new Viewport(0, 0, 1050, 900);
-        var target = new Vector3(3.5f, 3.5f, 7.4f + HeightOffset);
+        var target = new Vector3(3.5f, 3.5f, 7.4f + HeightOffset) + CameraTargetOffset;
         const float orbitDistance = 18.384777f;
         var elevation = MathHelper.ToRadians(MathHelper.Clamp(ElevationDegrees, -90f, 90f));
         var horizontal = new Vector3(MathF.Sin(Yaw), -MathF.Cos(Yaw), 0);

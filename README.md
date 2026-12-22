@@ -116,9 +116,9 @@ appear as small yellow cubes. Hover over a legal capture to tint the target piec
 - With Minesweeper enabled, LMB an unoccupied terrain cell to toggle a safe
   marker and RMB it to toggle a suspected-mine flag; annotations are turn-free
   and never inspect or modify the terrain or hidden minefield
-- Left-drag sideways over the world: orbit continuously around the board
-- Left-drag vertically: orbit through the full −90° to +90° vertical arc
-- Up / Down arrows: translate the camera along world Z
+- `WASD`: move parallel to the board; `Space` / `Shift`: fly up / down
+- Right-click: toggle mouse panning; move the mouse to look around while enabled
+- Click: select or move at the centered crosshair
 - `Q`, `E`: rotate the camera by 90 degrees
 - Middle mouse button: toggle two-layer focus
 - Mouse wheel outside layer focus: zoom the perspective camera in or out
